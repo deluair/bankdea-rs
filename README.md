@@ -300,6 +300,79 @@ fn run() -> Result<()> {
 
 ---
 
+## Python, R & Stata Wrappers (Zero Extra Crates)
+
+Thin, zero-extra-crate wrappers let Economics and Finance researchers invoke the compiled `bankdea` Rust binary directly from Python, R, or Stata with automatic temporary CSV/JSON marshaling and full IEEE-754 double precision. Build once with `cargo build --release` (all wrappers resolve `BANKDEA_BIN`, `CARGO_TARGET_DIR`, `target/release/bankdea`, and `PATH` automatically).
+
+### Python (`wrappers/python/bankdea_py.py`)
+
+Requires only Python stdlib + `numpy` (accepts NumPy arrays, Python lists, or pandas DataFrames; returns typed dataclasses with `np.ndarray` fields).
+
+```python
+import numpy as np
+from wrappers.python.bankdea_py import dea, malmquist, bootstrap, truncreg, estimate
+
+res  = dea(X, Y, rts="vrs", orientation="input", scale_rts=True)       # res.scores, res.input_slacks, res.scale_efficiency
+malm = malmquist(X_panel, Y_panel, orientation="output")               # supports 3D (T, N, m) or stacked 2D + dmu_ids/periods
+boot = bootstrap(X, Y, rts="vrs", reps=1000, seed=20260101)            # boot.bias_corrected_scores
+reg  = truncreg(X, Y, Z, algorithm=2, l1=100, l2=1000, seed=20260101)  # reg.beta, reg.ci_lower, reg.ci_upper, reg.p_values
+est  = estimate("benchmarks/data/parity.csv", reps=1000, l1=100, l2=1000)
+```
+
+```bash
+python3 wrappers/python/bankdea_py.py --doctest -v   # run built-in doctests
+python3 wrappers/python/bankdea_py.py                # run end-to-end example
+```
+
+### R (`wrappers/r/bankdea.R`)
+
+Uses `data.table::fwrite` for fast exact-precision CSV export (with a base-R exact-precision fallback) and returns tidy S3 `list` / `data.frame` objects (parses JSON via `jsonlite` if installed, otherwise uses a built-in pure base-R RFC-8259 parser).
+
+```r
+source("wrappers/r/bankdea.R")
+
+res  <- bankdea_dea(df0, inputs = c("total_deposits", "total_equity", "interest_expense"),
+                    outputs = c("total_loans_net", "other_earning_assets", "interest_income"),
+                    id_col = "dmu_id", rts = "vrs", scale_rts = TRUE)  # res$scores, res$peers
+malm <- bankdea_malmquist(panel_df, inputs = in_cols, outputs = out_cols,
+                          id_col = "dmu_id", period_col = "period")    # malm$transitions
+boot <- bankdea_bootstrap(df0, inputs = in_cols, outputs = out_cols, reps = 1000L)
+reg  <- bankdea_truncreg(df0, inputs = in_cols, outputs = out_cols,
+                         covariates = cov_cols, algorithm = 2L, l1 = 100L, l2 = 1000L)
+est  <- bankdea_estimate("benchmarks/data/parity.csv", reps = 1000L, l1 = 100L, l2 = 1000L)
+```
+
+### Stata (`wrappers/stata/bankdea.ado`)
+
+Self-contained `.ado` command (zero external SSC packages) that exports the active `if`/`in` sample to a temporary double-precision CSV, invokes `bankdea` via `shell`, parses JSON in built-in Mata, optionally writes per-DMU variables via `generate()`, and stores results in both `e()` and `r()` scalars (plus `e(b)`, `e(V)`, `e(table)`, and `e(transitions)`).
+
+```stata
+adopath ++ "wrappers/stata"
+set type double
+import delimited using "benchmarks/data/parity.csv", clear
+
+* Two-stage VRS DEA + FGL RTS classification, writing eff_bcc / eff_bcc_se / eff_bcc_rts
+bankdea if period == "2024-12-31", ///
+    inputs(total_deposits total_equity interest_expense) ///
+    outputs(total_loans_net other_earning_assets interest_income) ///
+    id(dmu_id) model(dea) rts(vrs) scalerts generate(eff_bcc)
+display e(mean_score) r(mean_score) e(mean_scale_eff)
+
+* Malmquist TFP panel & Simar-Wilson (2007) Algorithm #2 truncated regression
+bankdea, inputs(total_deposits total_equity interest_expense) ///
+    outputs(total_loans_net other_earning_assets interest_income) ///
+    id(dmu_id) period(period) model(malmquist) orientation(output)
+
+bankdea if period == "2024-12-31", ///
+    inputs(total_deposits total_equity interest_expense) ///
+    outputs(total_loans_net other_earning_assets interest_income) ///
+    covariates(log_total_assets tier1_leverage_ratio_pct loans_to_assets) ///
+    id(dmu_id) model(truncreg) algorithm(2) l1(100) l2(1000) seed(20260101)
+matrix list e(table)
+```
+
+---
+
 ## Numerical Parity & Local Verification
 
 Target tolerance: **`1e-8`** on efficiency scores, Malmquist EC/TC/TFP/PEC/SEC, truncated-normal MLE parameters, and deterministic-RNG bootstrap bias-corrected scores.
@@ -384,6 +457,10 @@ bankdea-rs/
 ├── docs/
 │   ├── MATH_SPEC.md            # Complete mathematical derivations & references
 │   └── DATA_PROVENANCE.md      # FDIC/FFIEC Call Report schema & slice verification
+├── wrappers/
+│   ├── python/bankdea_py.py    # Zero-extra-crate Python + NumPy wrapper & doctests
+│   ├── r/bankdea.R             # Zero-extra-crate R + data.table::fwrite wrapper
+│   └── stata/bankdea.ado       # Zero-SSC Stata .ado + Mata JSON wrapper (`e()` / `r()`)
 ├── scripts/verify.sh           # 5-gate local CI verification script
 └── LICENSE                     # MIT
 ```
