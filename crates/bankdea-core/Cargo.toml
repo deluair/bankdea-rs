@@ -1,0 +1,10 @@
+[package]
+name = "bankdea-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure base Rust DEA (CCR/BCC), Malmquist TFP, and Simar-Wilson double bootstrap library"
+
+[dependencies]

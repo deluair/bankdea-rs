@@ -1,0 +1,2448 @@
+//! CCR (CRS), BCC (VRS), NIRS, and NDRS Data Envelopment Analysis models:
+//! two-stage exact efficiency scores, slacks, peers, dual multipliers, scale efficiency,
+//! and Färe–Grosskopf–Lovell returns-to-scale classification.
+
+use crate::data::DeaDataset;
+use crate::error::{BankdeaError, Result};
+use crate::linalg::{f_dist_sf, geometric_mean, kahan_sum, WelfordAccumulator};
+use crate::rng::Xoshiro256StarStar;
+use crate::simplex::{
+    ConstraintSense, LpProblem, LpSense, LpStatus, SimplexConfig, SimplexSolver,
+    StandardSimplexWorkspace,
+};
+
+/// Radial projection orientation of a DEA model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    /// Input-oriented contraction: Farrell $\hat{\theta}_i \in (0, 1]$, Shephard $\hat{D}_I = 1/\hat{\theta}_i \ge 1$.
+    Input,
+    /// Output-oriented expansion: Farrell $\hat{\phi}_i \ge 1$, Shephard $\hat{D}_O = 1/\hat{\phi}_i \in (0, 1]$.
+    Output,
+}
+
+/// Returns-to-scale technology specification for DEA intensity constraints $\Lambda_{\text{RTS}}$.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnsToScale {
+    /// Constant Returns to Scale (CCR, Charnes–Cooper–Rhodes 1978): $\lambda \ge 0$.
+    Crs,
+    /// Variable Returns to Scale (BCC, Banker–Charnes–Cooper 1984): $\mathbf{1}^\top \lambda = 1, \lambda \ge 0$.
+    Vrs,
+    /// Non-Increasing Returns to Scale: $\mathbf{1}^\top \lambda \le 1, \lambda \ge 0$.
+    Nirs,
+    /// Non-Decreasing Returns to Scale: $\mathbf{1}^\top \lambda \ge 1, \lambda \ge 0$.
+    Ndrs,
+}
+
+/// Local Returns-to-Scale classification via Färe, Grosskopf & Lovell (1985, 1994).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtsClassification {
+    /// Constant returns to scale (operating at Most Productive Scale Size, $\text{SE}_i = 1$).
+    Constant,
+    /// Increasing returns to scale (sub-optimal scale; too small).
+    Increasing,
+    /// Decreasing returns to scale (supra-optimal scale; too large).
+    Decreasing,
+}
+
+/// Configuration for [`solve_dea`], [`solve_dea_against_reference`], and [`solve_scale_efficiency`].
+#[derive(Debug, Clone)]
+pub struct DeaConfig {
+    /// Input- or output-oriented radial optimization.
+    pub orientation: Orientation,
+    /// Returns-to-scale frontier assumption.
+    pub rts: ReturnsToScale,
+    /// Whether to run Stage 2 max-slack LP for exact slacks, targets, and Pareto–Koopmans status.
+    pub compute_slacks: bool,
+    /// Whether to compute CRS/VRS/NIRS scale efficiency and local RTS classification.
+    pub compute_rts_classification: bool,
+    /// Minimum intensity $\lambda_j^*$ to report a DMU as an active peer (default `1e-9`).
+    pub peer_tol: f64,
+    /// Tolerance for classifying radial efficiency score as equal to `1.0` (default `1e-9`).
+    pub efficiency_tol: f64,
+    /// Tolerance for classifying total slack as zero for strong efficiency (default `1e-9`).
+    pub slack_tol: f64,
+    /// Tolerance for comparing CRS, VRS, and NIRS scores in RTS classification (default `1e-7`).
+    pub rts_tol: f64,
+    /// Worker thread count (`0` = automatic via `std::thread::available_parallelism`).
+    pub num_threads: usize,
+    /// Underlying Revised Simplex LP solver configuration.
+    pub simplex: SimplexConfig,
+}
+
+impl Default for DeaConfig {
+    fn default() -> Self {
+        Self {
+            orientation: Orientation::Input,
+            rts: ReturnsToScale::Vrs,
+            compute_slacks: true,
+            compute_rts_classification: false,
+            peer_tol: 1e-9,
+            efficiency_tol: 1e-9,
+            slack_tol: 1e-9,
+            rts_tol: 1e-7,
+            num_threads: 0,
+            simplex: SimplexConfig::default(),
+        }
+    }
+}
+
+/// Active reference peer weight $\lambda_j^* > \tau_{\text{peer}}$ for an evaluated DMU.
+#[derive(Debug, Clone)]
+pub struct PeerWeight {
+    /// Zero-based index of the reference peer DMU.
+    pub dmu_index: usize,
+    /// Identifier of the reference peer DMU.
+    pub dmu_id: String,
+    /// Optimal intensity weight $\lambda_j^*$.
+    pub weight: f64,
+}
+
+/// Complete DEA evaluation record for a single DMU.
+#[derive(Debug, Clone)]
+pub struct DeaDmuResult {
+    /// Zero-based DMU index.
+    pub dmu_index: usize,
+    /// DMU identifier.
+    pub dmu_id: String,
+    /// Farrell radial efficiency score ($\hat{\theta}_i \in (0, 1]$ input; $\hat{\phi}_i \ge 1$ output).
+    pub score: f64,
+    /// Shephard distance function ($\hat{D}_I = 1/\hat{\theta}_i \ge 1$ input; $\hat{D}_O = 1/\hat{\phi}_i \in (0, 1]$ output).
+    pub shephard_distance: f64,
+    /// Unified $\ge 1$ inefficiency measure $\hat{\delta}_i$ used in Simar & Wilson (2007).
+    pub inefficiency_delta: f64,
+    /// `true` iff radial score equals `1.0` within `efficiency_tol`.
+    pub is_weakly_efficient: bool,
+    /// `true` iff weakly efficient AND scale-invariant normalized slack
+    /// $\sum_r s_r^{-*}/\max_j x_{rj} + \sum_k s_k^{+*}/\max_j y_{kj} \le$ `slack_tol`
+    /// (Pareto–Koopmans efficient).
+    pub is_strongly_efficient: bool,
+    /// Optimal Stage 2 input slacks $s^{-*} \in \mathbb{R}_+^m$.
+    pub input_slacks: Vec<f64>,
+    /// Optimal Stage 2 output slacks $s^{+*} \in \mathbb{R}_+^s$.
+    pub output_slacks: Vec<f64>,
+    /// Total slack $\mathbf{1}_m^\top s^{-*} + \mathbf{1}_s^\top s^{+*}$.
+    pub total_slack: f64,
+    /// Projected frontier input targets $x_i^* = X \lambda^*$.
+    pub input_targets: Vec<f64>,
+    /// Projected frontier output targets $y_i^* = Y \lambda^*$.
+    pub output_targets: Vec<f64>,
+    /// Non-zero reference peers $E_i = \{(j, \lambda_j^*) : \lambda_j^* > \tau_{\text{peer}}\}$.
+    pub peers: Vec<PeerWeight>,
+    /// Optimal Stage 1 dual input multipliers $v^* \in \mathbb{R}_+^m$.
+    pub input_multipliers: Vec<f64>,
+    /// Optimal Stage 1 dual output multipliers $u^* \in \mathbb{R}_+^s$.
+    pub output_multipliers: Vec<f64>,
+    /// Optimal Stage 1 dual RTS intercept ($u_0^*$ input; $w_0^*$ output; `0.0` for CRS).
+    pub rts_intercept: f64,
+    /// Scale efficiency $\text{SE}_i \in (0, 1]$, populated when `compute_rts_classification = true`.
+    pub scale_efficiency: Option<f64>,
+    /// Local RTS classification, populated when `compute_rts_classification = true`.
+    pub rts_classification: Option<RtsClassification>,
+}
+
+/// Scale efficiency and local returns-to-scale diagnostic for a single DMU.
+#[derive(Debug, Clone)]
+pub struct ScaleEfficiencyResult {
+    /// Zero-based DMU index.
+    pub dmu_index: usize,
+    /// DMU identifier.
+    pub dmu_id: String,
+    /// Farrell radial efficiency under CRS.
+    pub crs_score: f64,
+    /// Farrell radial efficiency under VRS.
+    pub vrs_score: f64,
+    /// Farrell radial efficiency under NIRS.
+    pub nirs_score: f64,
+    /// Scale efficiency $\text{SE}_i \in (0, 1]$.
+    pub scale_efficiency: f64,
+    /// Färe–Grosskopf–Lovell returns-to-scale classification.
+    pub rts: RtsClassification,
+}
+
+/// Full DEA model output across all $N$ DMUs.
+#[derive(Debug, Clone)]
+pub struct DeaResult {
+    /// Model orientation used.
+    pub orientation: Orientation,
+    /// Returns-to-scale assumption used.
+    pub rts: ReturnsToScale,
+    /// Per-DMU detailed results.
+    pub dmus: Vec<DeaDmuResult>,
+    /// Arithmetic mean of Farrell scores.
+    pub mean_score: f64,
+    /// Geometric mean of Farrell scores.
+    pub geometric_mean_score: f64,
+    /// Count of weakly (Farrell) efficient DMUs.
+    pub n_weakly_efficient: usize,
+    /// Count of strongly (Pareto–Koopmans) efficient DMUs.
+    pub n_strongly_efficient: usize,
+}
+
+pub(crate) fn resolve_num_threads(requested: usize) -> usize {
+    if requested > 0 {
+        requested
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    }
+}
+
+fn validate_dea_config(config: &DeaConfig) -> Result<()> {
+    if !config.peer_tol.is_finite()
+        || config.peer_tol < 0.0
+        || !config.efficiency_tol.is_finite()
+        || config.efficiency_tol < 0.0
+        || !config.slack_tol.is_finite()
+        || config.slack_tol < 0.0
+        || !config.rts_tol.is_finite()
+        || config.rts_tol < 0.0
+    {
+        return Err(BankdeaError::InvalidConfig(
+            "DEA tolerances must be finite and non-negative".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Clamps tiny floating-point LP roundoff across the exact mathematical boundary `1.0`
+/// for self-evaluation ($\hat{\theta}_i \le 1$ input; $\hat{\phi}_i \ge 1$ output).
+#[inline]
+fn clamp_self_score(score: f64, orientation: Orientation, verify_tol: f64) -> f64 {
+    match orientation {
+        Orientation::Input => {
+            if score > 1.0 && score <= 1.0 + verify_tol {
+                1.0
+            } else {
+                score
+            }
+        }
+        Orientation::Output => {
+            if score < 1.0 && score >= 1.0 - verify_tol {
+                1.0
+            } else {
+                score
+            }
+        }
+    }
+}
+
+/// Pre-scaled shared reference frontier layout for fast batch Stage 1 DEA solves.
+struct ScaledStage1Template {
+    n_ref: usize,
+    m: usize,
+    s: usize,
+    p: usize,
+    q: usize,
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    in_inv: Vec<f64>,
+    out_inv: Vec<f64>,
+    /// Column-major matrix of size `p * q`; column `n_ref` is reserved for the radial variable.
+    a_base: Vec<f64>,
+    /// Row-major transpose of `a_base` (`p x q`) for 4-wide vertical SIMD full pricing.
+    a_rows_base: Vec<f64>,
+    c: Vec<f64>,
+}
+
+impl ScaledStage1Template {
+    fn from_reference(
+        reference: &DeaDataset,
+        orientation: Orientation,
+        rts: ReturnsToScale,
+    ) -> Self {
+        let n_ref = reference.n_dmus();
+        let m = reference.n_inputs();
+        let s = reference.n_outputs();
+        let has_rts_row = rts != ReturnsToScale::Crs;
+        let has_rts_slack = matches!(rts, ReturnsToScale::Nirs | ReturnsToScale::Ndrs);
+        let p = m + s + usize::from(has_rts_row);
+        // Columns: [0..n_ref) lambdas, [n_ref] theta/phi, [n_ref+1..+m) s-, [+s) s+, optional rts slack.
+        let q = n_ref + 1 + m + s + usize::from(has_rts_slack);
+
+        let mut in_max = vec![0.0_f64; m];
+        let mut out_max = vec![0.0_f64; s];
+        let x_all = reference.inputs_slice();
+        let y_all = reference.outputs_slice();
+        for j in 0..n_ref {
+            let x_row = &x_all[j * m..(j + 1) * m];
+            for r in 0..m {
+                if x_row[r] > in_max[r] {
+                    in_max[r] = x_row[r];
+                }
+            }
+            let y_row = &y_all[j * s..(j + 1) * s];
+            for k in 0..s {
+                if y_row[k] > out_max[k] {
+                    out_max[k] = y_row[k];
+                }
+            }
+        }
+        let in_inv: Vec<f64> = in_max
+            .iter()
+            .map(|&v| if v > 0.0 { 1.0 / v } else { 1.0 })
+            .collect();
+        let out_inv: Vec<f64> = out_max
+            .iter()
+            .map(|&v| if v > 0.0 { 1.0 / v } else { 1.0 })
+            .collect();
+
+        let mut a_base = vec![0.0_f64; p * q];
+        for j in 0..n_ref {
+            let col_off = j * p;
+            let x_row = &x_all[j * m..(j + 1) * m];
+            for r in 0..m {
+                a_base[col_off + r] = x_row[r] * in_inv[r];
+            }
+            let y_row = &y_all[j * s..(j + 1) * s];
+            for k in 0..s {
+                a_base[col_off + m + k] = y_row[k] * out_inv[k];
+            }
+            if has_rts_row {
+                a_base[col_off + m + s] = 1.0;
+            }
+        }
+
+        // Input slacks s^-_r (+e_r).
+        let slack_in_start = n_ref + 1;
+        for r in 0..m {
+            let col = slack_in_start + r;
+            a_base[col * p + r] = 1.0;
+        }
+        // Output surpluses s^+_k (-e_{m+k}).
+        let slack_out_start = slack_in_start + m;
+        for k in 0..s {
+            let col = slack_out_start + k;
+            a_base[col * p + m + k] = -1.0;
+        }
+        // Optional RTS slack/surplus.
+        if has_rts_slack {
+            let col = slack_out_start + s;
+            a_base[col * p + m + s] = match rts {
+                ReturnsToScale::Nirs => 1.0,
+                ReturnsToScale::Ndrs => -1.0,
+                ReturnsToScale::Crs | ReturnsToScale::Vrs => 0.0,
+            };
+        }
+
+        let mut a_rows_base = vec![0.0_f64; p * q];
+        for j in 0..q {
+            let col = &a_base[j * p..(j + 1) * p];
+            for r in 0..p {
+                a_rows_base[r * q + j] = col[r];
+            }
+        }
+
+        let mut c = vec![0.0_f64; q];
+        c[n_ref] = match orientation {
+            Orientation::Input => 1.0,
+            Orientation::Output => -1.0,
+        };
+
+        Self {
+            n_ref,
+            m,
+            s,
+            p,
+            q,
+            orientation,
+            rts,
+            in_inv,
+            out_inv,
+            a_base,
+            a_rows_base,
+            c,
+        }
+    }
+
+    /// Builds a thread-local copy of the column-major matrix so each thread can mutate
+    /// only column `n_ref` (the radial variable) per DMU without reallocating.
+    fn clone_matrix(&self) -> Vec<f64> {
+        self.a_base.clone()
+    }
+
+    fn clone_rows_matrix(&self) -> Vec<f64> {
+        self.a_rows_base.clone()
+    }
+
+    fn fill_dmu_column_and_rhs(
+        &self,
+        a_local: &mut [f64],
+        a_rows_local: Option<&mut [f64]>,
+        b_local: &mut [f64],
+        x_eval: &[f64],
+        y_eval: &[f64],
+    ) {
+        let p = self.p;
+        let q = self.q;
+        let m = self.m;
+        let s = self.s;
+        let col_radial = self.n_ref;
+        let col_off = col_radial * p;
+        for v in &mut a_local[col_off..col_off + p] {
+            *v = 0.0;
+        }
+        for v in b_local.iter_mut() {
+            *v = 0.0;
+        }
+
+        match self.orientation {
+            Orientation::Input => {
+                for r in 0..m {
+                    a_local[col_off + r] = -x_eval[r] * self.in_inv[r];
+                }
+                for k in 0..s {
+                    b_local[m + k] = y_eval[k] * self.out_inv[k];
+                }
+            }
+            Orientation::Output => {
+                for r in 0..m {
+                    b_local[r] = x_eval[r] * self.in_inv[r];
+                }
+                for k in 0..s {
+                    a_local[col_off + m + k] = -y_eval[k] * self.out_inv[k];
+                }
+            }
+        }
+        if self.rts != ReturnsToScale::Crs {
+            b_local[m + s] = 1.0;
+        }
+
+        if let Some(a_rows) = a_rows_local {
+            for r in 0..p {
+                a_rows[r * q + col_radial] = a_local[col_off + r];
+            }
+        }
+    }
+
+    /// Constructs the exact, always-invertible zero-Phase-I starting basis when DMU `self_ref_idx`
+    /// in the reference frontier is either identical to `(x_eval, y_eval)` or a radial scaling
+    /// of it (as in Simar-Wilson bootstrap pseudo-datasets).
+    fn build_self_init_basis(
+        &self,
+        self_ref_idx: usize,
+        x_eval: &[f64],
+        y_eval: &[f64],
+        init_basis: &mut [usize],
+    ) {
+        let m = self.m;
+        let s = self.s;
+        let col_radial = self.n_ref;
+        let slack_in_start = self.n_ref + 1;
+        let slack_out_start = slack_in_start + m;
+
+        let mut r0 = 0usize;
+        let mut best_x = -1.0_f64;
+        for r in 0..m {
+            let v = x_eval[r] * self.in_inv[r];
+            if v > best_x {
+                best_x = v;
+                r0 = r;
+            }
+        }
+        let mut k0 = 0usize;
+        let mut best_y = -1.0_f64;
+        for k in 0..s {
+            let v = y_eval[k] * self.out_inv[k];
+            if v > best_y {
+                best_y = v;
+                k0 = k;
+            }
+        }
+
+        let mut pos = 0usize;
+        init_basis[pos] = col_radial;
+        pos += 1;
+        init_basis[pos] = self_ref_idx;
+        pos += 1;
+
+        match (self.orientation, self.rts) {
+            (Orientation::Input, ReturnsToScale::Crs)
+            | (Orientation::Output, ReturnsToScale::Crs) => {
+                for r in 0..m {
+                    if r != r0 {
+                        init_basis[pos] = slack_in_start + r;
+                        pos += 1;
+                    }
+                }
+                for k in 0..s {
+                    if k != k0 {
+                        init_basis[pos] = slack_out_start + k;
+                        pos += 1;
+                    }
+                }
+            }
+            (Orientation::Input, _) => {
+                for r in 0..m {
+                    if r != r0 {
+                        init_basis[pos] = slack_in_start + r;
+                        pos += 1;
+                    }
+                }
+                for k in 0..s {
+                    init_basis[pos] = slack_out_start + k;
+                    pos += 1;
+                }
+            }
+            (Orientation::Output, _) => {
+                for r in 0..m {
+                    init_basis[pos] = slack_in_start + r;
+                    pos += 1;
+                }
+                for k in 0..s {
+                    if k != k0 {
+                        init_basis[pos] = slack_out_start + k;
+                        pos += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Stage1Solved {
+    score: f64,
+    lambdas: Vec<f64>,
+    input_slacks: Vec<f64>,
+    output_slacks: Vec<f64>,
+    input_multipliers: Vec<f64>,
+    output_multipliers: Vec<f64>,
+    rts_intercept: f64,
+}
+
+fn build_stage1_lp_problem(
+    reference: &DeaDataset,
+    x_eval: &[f64],
+    y_eval: &[f64],
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    in_inv: &[f64],
+    out_inv: &[f64],
+) -> Result<LpProblem> {
+    let n_ref = reference.n_dmus();
+    let m = reference.n_inputs();
+    let s = reference.n_outputs();
+    let n_vars = n_ref + 1;
+    let col_radial = n_ref;
+
+    let mut obj = vec![0.0_f64; n_vars];
+    obj[col_radial] = 1.0;
+    let sense = match orientation {
+        Orientation::Input => LpSense::Minimize,
+        Orientation::Output => LpSense::Maximize,
+    };
+    let mut lp = LpProblem::new(sense, obj)?;
+
+    let x_ref = reference.inputs_slice();
+    let y_ref = reference.outputs_slice();
+
+    // Input rows: X lambda - theta x_i <= 0 (input) OR X lambda <= x_i (output).
+    for r in 0..m {
+        let mut row = vec![0.0_f64; n_vars];
+        for j in 0..n_ref {
+            row[j] = x_ref[j * m + r] * in_inv[r];
+        }
+        let rhs = match orientation {
+            Orientation::Input => {
+                row[col_radial] = -x_eval[r] * in_inv[r];
+                0.0
+            }
+            Orientation::Output => x_eval[r] * in_inv[r],
+        };
+        lp.add_constraint(row, ConstraintSense::LessOrEqual, rhs)?;
+    }
+
+    // Output rows: Y lambda >= y_i (input) OR Y lambda - phi y_i >= 0 (output).
+    for k in 0..s {
+        let mut row = vec![0.0_f64; n_vars];
+        for j in 0..n_ref {
+            row[j] = y_ref[j * s + k] * out_inv[k];
+        }
+        let rhs = match orientation {
+            Orientation::Input => y_eval[k] * out_inv[k],
+            Orientation::Output => {
+                row[col_radial] = -y_eval[k] * out_inv[k];
+                0.0
+            }
+        };
+        lp.add_constraint(row, ConstraintSense::GreaterOrEqual, rhs)?;
+    }
+
+    // RTS convexity row.
+    match rts {
+        ReturnsToScale::Crs => {}
+        ReturnsToScale::Vrs => {
+            let mut row = vec![1.0_f64; n_vars];
+            row[col_radial] = 0.0;
+            lp.add_constraint(row, ConstraintSense::Equal, 1.0)?;
+        }
+        ReturnsToScale::Nirs => {
+            let mut row = vec![1.0_f64; n_vars];
+            row[col_radial] = 0.0;
+            lp.add_constraint(row, ConstraintSense::LessOrEqual, 1.0)?;
+        }
+        ReturnsToScale::Ndrs => {
+            let mut row = vec![1.0_f64; n_vars];
+            row[col_radial] = 0.0;
+            lp.add_constraint(row, ConstraintSense::GreaterOrEqual, 1.0)?;
+        }
+    }
+
+    Ok(lp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_stage1_from_full_solution(
+    sol: &crate::simplex::LpSolution,
+    reference: &DeaDataset,
+    x_eval: &[f64],
+    y_eval: &[f64],
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    in_inv: &[f64],
+    out_inv: &[f64],
+) -> Stage1Solved {
+    let n_ref = reference.n_dmus();
+    let m = reference.n_inputs();
+    let s = reference.n_outputs();
+    let score = sol.objective_value;
+    let lambdas = sol.primal[..n_ref].to_vec();
+
+    // Compute exact primal slacks in original units from (X lambda, Y lambda).
+    let x_ref = reference.inputs_slice();
+    let y_ref = reference.outputs_slice();
+    let mut input_slacks = vec![0.0_f64; m];
+    for r in 0..m {
+        let mut x_proj = 0.0_f64;
+        for (j, &lam) in lambdas.iter().enumerate() {
+            if lam > 0.0 {
+                x_proj += lam * x_ref[j * m + r];
+            }
+        }
+        let target_base = match orientation {
+            Orientation::Input => score * x_eval[r],
+            Orientation::Output => x_eval[r],
+        };
+        input_slacks[r] = (target_base - x_proj).max(0.0);
+    }
+    let mut output_slacks = vec![0.0_f64; s];
+    for k in 0..s {
+        let mut y_proj = 0.0_f64;
+        for (j, &lam) in lambdas.iter().enumerate() {
+            if lam > 0.0 {
+                y_proj += lam * y_ref[j * s + k];
+            }
+        }
+        let target_base = match orientation {
+            Orientation::Input => y_eval[k],
+            Orientation::Output => score * y_eval[k],
+        };
+        output_slacks[k] = (y_proj - target_base).max(0.0);
+    }
+
+    let mut input_multipliers = vec![0.0_f64; m];
+    let mut output_multipliers = vec![0.0_f64; s];
+    let rts_intercept = match orientation {
+        Orientation::Input => {
+            for r in 0..m {
+                input_multipliers[r] = (-sol.dual[r] * in_inv[r]).max(0.0);
+            }
+            for k in 0..s {
+                output_multipliers[k] = (sol.dual[m + k] * out_inv[k]).max(0.0);
+            }
+            if rts == ReturnsToScale::Crs {
+                0.0
+            } else {
+                -sol.dual[m + s]
+            }
+        }
+        Orientation::Output => {
+            for r in 0..m {
+                input_multipliers[r] = (sol.dual[r] * in_inv[r]).max(0.0);
+            }
+            for k in 0..s {
+                output_multipliers[k] = (-sol.dual[m + k] * out_inv[k]).max(0.0);
+            }
+            if rts == ReturnsToScale::Crs {
+                0.0
+            } else {
+                sol.dual[m + s]
+            }
+        }
+    };
+
+    Stage1Solved {
+        score,
+        lambdas,
+        input_slacks,
+        output_slacks,
+        input_multipliers,
+        output_multipliers,
+        rts_intercept,
+    }
+}
+
+type Stage2Slacks = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn solve_stage2_slacks(
+    dataset: &DeaDataset,
+    dmu_idx: usize,
+    score: f64,
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    solver: &SimplexSolver,
+) -> Result<Stage2Slacks> {
+    let n = dataset.n_dmus();
+    let m = dataset.n_inputs();
+    let s = dataset.n_outputs();
+    let x_eval = dataset.dmu_inputs(dmu_idx)?;
+    let y_eval = dataset.dmu_outputs(dmu_idx)?;
+
+    let attempt = |adj_score: f64| -> Result<Option<Stage2Slacks>> {
+        let n_vars = n + m + s;
+        let mut obj = vec![0.0_f64; n_vars];
+        for v in obj.iter_mut().skip(n) {
+            *v = 1.0;
+        }
+        let mut lp = LpProblem::new(LpSense::Maximize, obj)?;
+        let x_all = dataset.inputs_slice();
+        let y_all = dataset.outputs_slice();
+
+        for r in 0..m {
+            let mut row = vec![0.0_f64; n_vars];
+            for j in 0..n {
+                row[j] = x_all[j * m + r];
+            }
+            row[n + r] = 1.0;
+            let rhs = match orientation {
+                Orientation::Input => adj_score * x_eval[r],
+                Orientation::Output => x_eval[r],
+            };
+            lp.add_constraint(row, ConstraintSense::Equal, rhs)?;
+        }
+
+        for k in 0..s {
+            let mut row = vec![0.0_f64; n_vars];
+            for j in 0..n {
+                row[j] = y_all[j * s + k];
+            }
+            row[n + m + k] = -1.0;
+            let rhs = match orientation {
+                Orientation::Input => y_eval[k],
+                Orientation::Output => adj_score * y_eval[k],
+            };
+            lp.add_constraint(row, ConstraintSense::Equal, rhs)?;
+        }
+
+        match rts {
+            ReturnsToScale::Crs => {}
+            ReturnsToScale::Vrs => {
+                let mut row = vec![0.0_f64; n_vars];
+                for v in row.iter_mut().take(n) {
+                    *v = 1.0;
+                }
+                lp.add_constraint(row, ConstraintSense::Equal, 1.0)?;
+            }
+            ReturnsToScale::Nirs => {
+                let mut row = vec![0.0_f64; n_vars];
+                for v in row.iter_mut().take(n) {
+                    *v = 1.0;
+                }
+                lp.add_constraint(row, ConstraintSense::LessOrEqual, 1.0)?;
+            }
+            ReturnsToScale::Ndrs => {
+                let mut row = vec![0.0_f64; n_vars];
+                for v in row.iter_mut().take(n) {
+                    *v = 1.0;
+                }
+                lp.add_constraint(row, ConstraintSense::GreaterOrEqual, 1.0)?;
+            }
+        }
+
+        let sol = solver.solve(&lp)?;
+        if sol.status == LpStatus::Optimal {
+            let lambdas = sol.primal[..n].to_vec();
+            let s_in: Vec<f64> = sol.primal[n..n + m].iter().map(|&v| v.max(0.0)).collect();
+            let s_out: Vec<f64> = sol.primal[n + m..n + m + s]
+                .iter()
+                .map(|&v| v.max(0.0))
+                .collect();
+            Ok(Some((lambdas, s_in, s_out)))
+        } else {
+            Ok(None)
+        }
+    };
+
+    if let Some(res) = attempt(score)? {
+        return Ok(res);
+    }
+
+    // Tiny relaxation fallbacks if Stage 1 rounding made exact equality infeasible by ~1e-14..1e-11.
+    for &rel_eps in &[1e-12_f64, 1e-10_f64] {
+        let relaxed = match orientation {
+            Orientation::Input => score * (1.0 + rel_eps),
+            Orientation::Output => score * (1.0 - rel_eps),
+        };
+        if let Some(res) = attempt(relaxed)? {
+            return Ok(res);
+        }
+    }
+
+    Err(BankdeaError::NumericalFailure(format!(
+        "Stage 2 max-slack LP failed to converge for DMU {dmu_idx}"
+    )))
+}
+
+fn compute_targets_and_peers(
+    dataset: &DeaDataset,
+    lambdas: &[f64],
+    peer_tol: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<PeerWeight>) {
+    let n = dataset.n_dmus();
+    let m = dataset.n_inputs();
+    let s = dataset.n_outputs();
+    let x_all = dataset.inputs_slice();
+    let y_all = dataset.outputs_slice();
+    let ids = dataset.dmu_ids();
+
+    let mut input_targets = vec![0.0_f64; m];
+    let mut output_targets = vec![0.0_f64; s];
+    let mut peers = Vec::new();
+
+    for (j, &w) in lambdas.iter().enumerate().take(n) {
+        if w > 0.0 {
+            let x_row = &x_all[j * m..(j + 1) * m];
+            for r in 0..m {
+                input_targets[r] += w * x_row[r];
+            }
+            let y_row = &y_all[j * s..(j + 1) * s];
+            for k in 0..s {
+                output_targets[k] += w * y_row[k];
+            }
+            if w > peer_tol {
+                peers.push(PeerWeight {
+                    dmu_index: j,
+                    dmu_id: ids[j].clone(),
+                    weight: w,
+                });
+            }
+        }
+    }
+
+    (input_targets, output_targets, peers)
+}
+
+/// Pre-scaled shared reference frontier layout for fast zero-allocation Stage 2 max-slack LPs.
+struct ScaledStage2Template {
+    m: usize,
+    s: usize,
+    p: usize,
+    q_struct: usize,
+    q_total: usize,
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    in_inv: Vec<f64>,
+    out_inv: Vec<f64>,
+    /// Read-only flat column-major matrix (`p * q_total`), shared across all threads.
+    a_base: Vec<f64>,
+    /// Read-only row-major structural matrix (`p * q_struct`) for 4-wide SIMD Phase II pricing.
+    a_rows_struct: Vec<f64>,
+    /// Minimized objective on scaled slacks (`-1/in_inv[r]` and `-1/out_inv[k]`).
+    c: Vec<f64>,
+    /// Exact Phase I initial basis (uses `+e_r` input slacks and unit artificials).
+    init_basis: Vec<usize>,
+}
+
+impl ScaledStage2Template {
+    fn from_stage1(dataset: &DeaDataset, s1: &ScaledStage1Template) -> Self {
+        let n = dataset.n_dmus();
+        let m = s1.m;
+        let s = s1.s;
+        let p = s1.p;
+        let has_rts_row = s1.rts != ReturnsToScale::Crs;
+        let has_rts_slack = matches!(s1.rts, ReturnsToScale::Nirs | ReturnsToScale::Ndrs);
+        // Columns: [0..n) lambdas, [n..n+m) scaled s-, [n+m..n+m+s) scaled s+, optional rts slack.
+        let q_struct = n + m + s + usize::from(has_rts_slack);
+        let rts_needs_art = matches!(s1.rts, ReturnsToScale::Vrs | ReturnsToScale::Ndrs);
+        let n_art = s + usize::from(rts_needs_art);
+        let q_total = q_struct + n_art;
+
+        let x_all = dataset.inputs_slice();
+        let y_all = dataset.outputs_slice();
+        let mut a_base = vec![0.0_f64; p * q_total];
+        for j in 0..n {
+            let col_off = j * p;
+            let x_row = &x_all[j * m..(j + 1) * m];
+            for r in 0..m {
+                a_base[col_off + r] = x_row[r] * s1.in_inv[r];
+            }
+            let y_row = &y_all[j * s..(j + 1) * s];
+            for k in 0..s {
+                a_base[col_off + m + k] = y_row[k] * s1.out_inv[k];
+            }
+            if has_rts_row {
+                a_base[col_off + m + s] = 1.0;
+            }
+        }
+
+        let mut c = vec![0.0_f64; q_struct];
+        let mut init_basis = vec![0usize; p];
+        let mut max_slack_weight = 0.0_f64;
+        for &inv in s1.in_inv.iter().chain(s1.out_inv.iter()) {
+            let w = 1.0 / inv;
+            if w > max_slack_weight {
+                max_slack_weight = w;
+            }
+        }
+        let obj_norm = if max_slack_weight > 0.0 {
+            1.0 / max_slack_weight
+        } else {
+            1.0
+        };
+
+        for r in 0..m {
+            let col = n + r;
+            a_base[col * p + r] = 1.0;
+            c[col] = -(1.0 / s1.in_inv[r]) * obj_norm;
+            init_basis[r] = col;
+        }
+        for k in 0..s {
+            let col = n + m + k;
+            a_base[col * p + m + k] = -1.0;
+            c[col] = -(1.0 / s1.out_inv[k]) * obj_norm;
+            let art_col = q_struct + k;
+            a_base[art_col * p + m + k] = 1.0;
+            init_basis[m + k] = art_col;
+        }
+        if has_rts_slack {
+            let col = n + m + s;
+            a_base[col * p + m + s] = match s1.rts {
+                ReturnsToScale::Nirs => 1.0,
+                ReturnsToScale::Ndrs => -1.0,
+                ReturnsToScale::Crs | ReturnsToScale::Vrs => 0.0,
+            };
+        }
+        if has_rts_row {
+            if rts_needs_art {
+                let art_col = q_struct + s;
+                a_base[art_col * p + m + s] = 1.0;
+                init_basis[m + s] = art_col;
+            } else {
+                init_basis[m + s] = n + m + s;
+            }
+        }
+
+        let mut a_rows_struct = vec![0.0_f64; p * q_struct];
+        for j in 0..q_struct {
+            let col = &a_base[j * p..(j + 1) * p];
+            for r in 0..p {
+                a_rows_struct[r * q_struct + j] = col[r];
+            }
+        }
+
+        Self {
+            m,
+            s,
+            p,
+            q_struct,
+            q_total,
+            orientation: s1.orientation,
+            rts: s1.rts,
+            in_inv: s1.in_inv.clone(),
+            out_inv: s1.out_inv.clone(),
+            a_base,
+            a_rows_struct,
+            c,
+            init_basis,
+        }
+    }
+
+    fn fill_rhs(&self, b_local: &mut [f64], x_eval: &[f64], y_eval: &[f64], score: f64) {
+        let m = self.m;
+        let s = self.s;
+        match self.orientation {
+            Orientation::Input => {
+                for r in 0..m {
+                    b_local[r] = score * x_eval[r] * self.in_inv[r];
+                }
+                for k in 0..s {
+                    b_local[m + k] = y_eval[k] * self.out_inv[k];
+                }
+            }
+            Orientation::Output => {
+                for r in 0..m {
+                    b_local[r] = x_eval[r] * self.in_inv[r];
+                }
+                for k in 0..s {
+                    b_local[m + k] = score * y_eval[k] * self.out_inv[k];
+                }
+            }
+        }
+        if self.rts != ReturnsToScale::Crs {
+            b_local[m + s] = 1.0;
+        }
+    }
+}
+
+/// Reusable thread-local zero-allocation Stage 1 DEA workspace for bootstrap loops
+/// (Simar-Wilson 1998, Simar-Wilson 2002 RTS test, Simar-Wilson 2007 Algorithm #2).
+///
+/// Allocated once per worker thread; performs zero heap allocations per bootstrap
+/// replication and zero `DeaDataset` / `String` cloning.
+pub(crate) struct BootstrapDeaWorkspace {
+    n: usize,
+    m: usize,
+    s: usize,
+    p: usize,
+    q: usize,
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    in_max: Vec<f64>,
+    out_max: Vec<f64>,
+    in_inv: Vec<f64>,
+    out_inv: Vec<f64>,
+    a_cols: Vec<f64>,
+    a_rows: Vec<f64>,
+    b_local: Vec<f64>,
+    c: Vec<f64>,
+    init_basis: Vec<usize>,
+    seed_active: Vec<usize>,
+    ws: StandardSimplexWorkspace,
+    solver: SimplexSolver,
+}
+
+impl BootstrapDeaWorkspace {
+    pub(crate) fn new(
+        n: usize,
+        m: usize,
+        s: usize,
+        orientation: Orientation,
+        rts: ReturnsToScale,
+        simplex_config: &SimplexConfig,
+        frontier_seed_cols: &[usize],
+    ) -> Result<Self> {
+        let has_rts_row = rts != ReturnsToScale::Crs;
+        let has_rts_slack = matches!(rts, ReturnsToScale::Nirs | ReturnsToScale::Ndrs);
+        let p = m + s + usize::from(has_rts_row);
+        let q = n + 1 + m + s + usize::from(has_rts_slack);
+
+        let mut a_cols = vec![0.0_f64; p * q];
+        let slack_in_start = n + 1;
+        for r in 0..m {
+            a_cols[(slack_in_start + r) * p + r] = 1.0;
+        }
+        let slack_out_start = slack_in_start + m;
+        for k in 0..s {
+            a_cols[(slack_out_start + k) * p + m + k] = -1.0;
+        }
+        if has_rts_slack {
+            let col = slack_out_start + s;
+            a_cols[col * p + m + s] = match rts {
+                ReturnsToScale::Nirs => 1.0,
+                ReturnsToScale::Ndrs => -1.0,
+                ReturnsToScale::Crs | ReturnsToScale::Vrs => 0.0,
+            };
+        }
+
+        let mut a_rows = vec![0.0_f64; p * q];
+        for j in (n + 1)..q {
+            for r in 0..p {
+                a_rows[r * q + j] = a_cols[j * p + r];
+            }
+        }
+        if has_rts_row {
+            for j in 0..n {
+                a_cols[j * p + m + s] = 1.0;
+                a_rows[(m + s) * q + j] = 1.0;
+            }
+        }
+
+        let mut c = vec![0.0_f64; q];
+        c[n] = match orientation {
+            Orientation::Input => 1.0,
+            Orientation::Output => -1.0,
+        };
+
+        let mut seed_active = Vec::with_capacity(frontier_seed_cols.len() + (q - n));
+        for &col in frontier_seed_cols {
+            if col < n {
+                seed_active.push(col);
+            }
+        }
+        for col in n..q {
+            seed_active.push(col);
+        }
+
+        let solver = SimplexSolver::with_config(simplex_config.clone())?;
+
+        Ok(Self {
+            n,
+            m,
+            s,
+            p,
+            q,
+            orientation,
+            rts,
+            in_max: vec![0.0_f64; m],
+            out_max: vec![0.0_f64; s],
+            in_inv: vec![1.0_f64; m],
+            out_inv: vec![1.0_f64; s],
+            a_cols,
+            a_rows,
+            b_local: vec![0.0_f64; p],
+            c,
+            init_basis: vec![0usize; p],
+            seed_active,
+            ws: StandardSimplexWorkspace::new(p, q),
+            solver,
+        })
+    }
+
+    /// Evaluates Stage 1 radial scores of `(eval_x, eval_y)` against `(ref_x, ref_y)`
+    /// into `out_scores[..n]` (`f64::NAN` if infeasible), performing zero heap allocations
+    /// on the fast path.
+    pub(crate) fn evaluate_into(
+        &mut self,
+        eval_x: &[f64],
+        eval_y: &[f64],
+        ref_x: &[f64],
+        ref_y: &[f64],
+        out_scores: &mut [f64],
+    ) -> Result<()> {
+        let n = self.n;
+        let m = self.m;
+        let s = self.s;
+        let p = self.p;
+        let q = self.q;
+
+        // 1. Compute reference scaling factors in-place.
+        self.in_max.fill(0.0);
+        self.out_max.fill(0.0);
+        for j in 0..n {
+            let xr = &ref_x[j * m..(j + 1) * m];
+            for r in 0..m {
+                if xr[r] > self.in_max[r] {
+                    self.in_max[r] = xr[r];
+                }
+            }
+            let yr = &ref_y[j * s..(j + 1) * s];
+            for k in 0..s {
+                if yr[k] > self.out_max[k] {
+                    self.out_max[k] = yr[k];
+                }
+            }
+        }
+        for r in 0..m {
+            self.in_inv[r] = if self.in_max[r] > 0.0 {
+                1.0 / self.in_max[r]
+            } else {
+                1.0
+            };
+        }
+        for k in 0..s {
+            self.out_inv[k] = if self.out_max[k] > 0.0 {
+                1.0 / self.out_max[k]
+            } else {
+                1.0
+            };
+        }
+
+        // 2. Populate reference columns 0..n in both column-major and row-major layouts.
+        for j in 0..n {
+            let col_off = j * p;
+            let xr = &ref_x[j * m..(j + 1) * m];
+            for r in 0..m {
+                let v = xr[r] * self.in_inv[r];
+                self.a_cols[col_off + r] = v;
+                self.a_rows[r * q + j] = v;
+            }
+            let yr = &ref_y[j * s..(j + 1) * s];
+            for k in 0..s {
+                let v = yr[k] * self.out_inv[k];
+                self.a_cols[col_off + m + k] = v;
+                self.a_rows[(m + k) * q + j] = v;
+            }
+        }
+
+        // 3. Seed active candidate list deterministically for this replication.
+        self.ws.reset_active_cols(q, &self.seed_active);
+
+        let col_radial = n;
+        let col_off = col_radial * p;
+        let slack_in_start = n + 1;
+        let slack_out_start = slack_in_start + m;
+
+        // 4. Solve all N DMUs with zero heap allocations.
+        for (i, out_slot) in out_scores.iter_mut().enumerate().take(n) {
+            let x_eval = &eval_x[i * m..(i + 1) * m];
+            let y_eval = &eval_y[i * s..(i + 1) * s];
+
+            for r in 0..p {
+                self.a_cols[col_off + r] = 0.0;
+                self.b_local[r] = 0.0;
+            }
+
+            let mut r0 = 0usize;
+            let mut best_x = -1.0_f64;
+            for r in 0..m {
+                let v = x_eval[r] * self.in_inv[r];
+                if v > best_x {
+                    best_x = v;
+                    r0 = r;
+                }
+                match self.orientation {
+                    Orientation::Input => self.a_cols[col_off + r] = -v,
+                    Orientation::Output => self.b_local[r] = v,
+                }
+            }
+            let mut k0 = 0usize;
+            let mut best_y = -1.0_f64;
+            for k in 0..s {
+                let v = y_eval[k] * self.out_inv[k];
+                if v > best_y {
+                    best_y = v;
+                    k0 = k;
+                }
+                match self.orientation {
+                    Orientation::Input => self.b_local[m + k] = v,
+                    Orientation::Output => self.a_cols[col_off + m + k] = -v,
+                }
+            }
+            if self.rts != ReturnsToScale::Crs {
+                self.b_local[m + s] = 1.0;
+            }
+            for r in 0..p {
+                self.a_rows[r * q + col_radial] = self.a_cols[col_off + r];
+            }
+
+            let mut pos = 0usize;
+            self.init_basis[pos] = col_radial;
+            pos += 1;
+            self.init_basis[pos] = i;
+            pos += 1;
+            match (self.orientation, self.rts) {
+                (Orientation::Input, ReturnsToScale::Crs)
+                | (Orientation::Output, ReturnsToScale::Crs) => {
+                    for r in 0..m {
+                        if r != r0 {
+                            self.init_basis[pos] = slack_in_start + r;
+                            pos += 1;
+                        }
+                    }
+                    for k in 0..s {
+                        if k != k0 {
+                            self.init_basis[pos] = slack_out_start + k;
+                            pos += 1;
+                        }
+                    }
+                }
+                (Orientation::Input, _) => {
+                    for r in 0..m {
+                        if r != r0 {
+                            self.init_basis[pos] = slack_in_start + r;
+                            pos += 1;
+                        }
+                    }
+                    for k in 0..s {
+                        self.init_basis[pos] = slack_out_start + k;
+                        pos += 1;
+                    }
+                }
+                (Orientation::Output, _) => {
+                    for r in 0..m {
+                        self.init_basis[pos] = slack_in_start + r;
+                        pos += 1;
+                    }
+                    for k in 0..s {
+                        if k != k0 {
+                            self.init_basis[pos] = slack_out_start + k;
+                            pos += 1;
+                        }
+                    }
+                }
+            }
+
+            let fast = self.ws.solve_warm_basis_fast(
+                q,
+                &self.a_cols,
+                Some(&self.a_rows),
+                &self.b_local,
+                &self.c,
+                &self.init_basis,
+                self.solver.config(),
+                true,
+            )?;
+
+            if fast.status == LpStatus::Optimal {
+                let score = match self.orientation {
+                    Orientation::Input => fast.objective_value,
+                    Orientation::Output => -fast.objective_value,
+                };
+                if score.is_finite() && score > 0.0 {
+                    *out_slot = score;
+                    continue;
+                }
+            }
+
+            // Rare numerical fallback: full Two-Phase Revised Simplex with Ruiz equilibration.
+            let lp = build_stage1_lp_from_slices(
+                n,
+                m,
+                s,
+                ref_x,
+                ref_y,
+                x_eval,
+                y_eval,
+                self.orientation,
+                self.rts,
+                &self.in_inv,
+                &self.out_inv,
+            )?;
+            let sol = self.solver.solve(&lp)?;
+            match sol.status {
+                LpStatus::Optimal => {
+                    *out_slot = if sol.objective_value.is_finite() && sol.objective_value > 0.0 {
+                        sol.objective_value
+                    } else {
+                        f64::NAN
+                    };
+                }
+                LpStatus::Infeasible | LpStatus::Unbounded => {
+                    *out_slot = f64::NAN;
+                }
+                LpStatus::MaxIterations => {
+                    return Err(BankdeaError::LpMaxIterations {
+                        iterations: sol.iterations,
+                        context: format!("Bootstrap Stage 1 DEA DMU {i}"),
+                    });
+                }
+                LpStatus::NumericalFailure => {
+                    return Err(BankdeaError::NumericalFailure(format!(
+                        "Bootstrap Stage 1 DEA numerical failure at DMU {i}"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stage1_lp_from_slices(
+    n_ref: usize,
+    m: usize,
+    s: usize,
+    x_ref: &[f64],
+    y_ref: &[f64],
+    x_eval: &[f64],
+    y_eval: &[f64],
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    in_inv: &[f64],
+    out_inv: &[f64],
+) -> Result<LpProblem> {
+    let n_vars = n_ref + 1;
+    let col_radial = n_ref;
+
+    let mut obj = vec![0.0_f64; n_vars];
+    obj[col_radial] = 1.0;
+    let sense = match orientation {
+        Orientation::Input => LpSense::Minimize,
+        Orientation::Output => LpSense::Maximize,
+    };
+    let mut lp = LpProblem::new(sense, obj)?;
+
+    for r in 0..m {
+        let mut row = vec![0.0_f64; n_vars];
+        for j in 0..n_ref {
+            row[j] = x_ref[j * m + r] * in_inv[r];
+        }
+        let rhs = match orientation {
+            Orientation::Input => {
+                row[col_radial] = -x_eval[r] * in_inv[r];
+                0.0
+            }
+            Orientation::Output => x_eval[r] * in_inv[r],
+        };
+        lp.add_constraint(row, ConstraintSense::LessOrEqual, rhs)?;
+    }
+
+    for k in 0..s {
+        let mut row = vec![0.0_f64; n_vars];
+        for j in 0..n_ref {
+            row[j] = y_ref[j * s + k] * out_inv[k];
+        }
+        let rhs = match orientation {
+            Orientation::Input => y_eval[k] * out_inv[k],
+            Orientation::Output => {
+                row[col_radial] = -y_eval[k] * out_inv[k];
+                0.0
+            }
+        };
+        lp.add_constraint(row, ConstraintSense::GreaterOrEqual, rhs)?;
+    }
+
+    match rts {
+        ReturnsToScale::Crs => {}
+        ReturnsToScale::Vrs => {
+            let mut row = vec![1.0_f64; n_vars];
+            row[col_radial] = 0.0;
+            lp.add_constraint(row, ConstraintSense::Equal, 1.0)?;
+        }
+        ReturnsToScale::Nirs => {
+            let mut row = vec![1.0_f64; n_vars];
+            row[col_radial] = 0.0;
+            lp.add_constraint(row, ConstraintSense::LessOrEqual, 1.0)?;
+        }
+        ReturnsToScale::Ndrs => {
+            let mut row = vec![1.0_f64; n_vars];
+            row[col_radial] = 0.0;
+            lp.add_constraint(row, ConstraintSense::GreaterOrEqual, 1.0)?;
+        }
+    }
+
+    Ok(lp)
+}
+
+/// Fast Stage 1 radial score evaluation of `evaluated` against `reference` when
+/// `reference` has the same number of DMUs and each DMU `i` is a positive radial scaling
+/// of `reference[i]` (true for self-DEA and Simar-Wilson bootstrap pseudo-datasets!).
+pub(crate) fn solve_stage1_scores_with_self_basis(
+    evaluated: &DeaDataset,
+    reference: &DeaDataset,
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    simplex_config: &SimplexConfig,
+    num_threads: usize,
+) -> Result<Vec<Option<f64>>> {
+    let n = evaluated.n_dmus();
+    if reference.n_dmus() != n
+        || reference.n_inputs() != evaluated.n_inputs()
+        || reference.n_outputs() != evaluated.n_outputs()
+    {
+        return Err(BankdeaError::DimensionMismatch {
+            expected: n,
+            actual: reference.n_dmus(),
+            context: "solve_stage1_scores_with_self_basis",
+        });
+    }
+
+    let template = ScaledStage1Template::from_reference(reference, orientation, rts);
+    let threads = resolve_num_threads(num_threads).min(n).max(1);
+    let solver = SimplexSolver::with_config(simplex_config.clone())?;
+    let mut out = vec![None; n];
+
+    if threads <= 1 || n < 8 {
+        let mut a_local = template.clone_matrix();
+        let mut a_rows_local = template.clone_rows_matrix();
+        let mut b_local = vec![0.0_f64; template.p];
+        let mut init_basis = vec![0usize; template.p];
+        let mut ws = StandardSimplexWorkspace::new(template.p, template.q);
+        for (i, slot) in out.iter_mut().enumerate().take(n) {
+            *slot = solve_single_bootstrap_dmu(
+                i,
+                evaluated,
+                reference,
+                &template,
+                &mut a_local,
+                &mut a_rows_local,
+                &mut b_local,
+                &mut init_basis,
+                &mut ws,
+                &solver,
+            )?;
+        }
+        return Ok(out);
+    }
+
+    let chunk_size = n.div_ceil(threads);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(threads);
+        for (tid, out_chunk) in out.chunks_mut(chunk_size).enumerate() {
+            let start = tid * chunk_size;
+            let template_ref = &template;
+            let solver_ref = &solver;
+            handles.push(scope.spawn(move || -> Result<()> {
+                let mut a_local = template_ref.clone_matrix();
+                let mut a_rows_local = template_ref.clone_rows_matrix();
+                let mut b_local = vec![0.0_f64; template_ref.p];
+                let mut init_basis = vec![0usize; template_ref.p];
+                let mut ws = StandardSimplexWorkspace::new(template_ref.p, template_ref.q);
+                for (offset, slot) in out_chunk.iter_mut().enumerate() {
+                    *slot = solve_single_bootstrap_dmu(
+                        start + offset,
+                        evaluated,
+                        reference,
+                        template_ref,
+                        &mut a_local,
+                        &mut a_rows_local,
+                        &mut b_local,
+                        &mut init_basis,
+                        &mut ws,
+                        solver_ref,
+                    )?;
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(BankdeaError::NumericalFailure(
+                        "worker thread panicked during DEA solve".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_single_bootstrap_dmu(
+    i: usize,
+    evaluated: &DeaDataset,
+    reference: &DeaDataset,
+    template: &ScaledStage1Template,
+    a_local: &mut [f64],
+    a_rows_local: &mut [f64],
+    b_local: &mut [f64],
+    init_basis: &mut [usize],
+    ws: &mut StandardSimplexWorkspace,
+    solver: &SimplexSolver,
+) -> Result<Option<f64>> {
+    let x_eval = evaluated.dmu_inputs(i)?;
+    let y_eval = evaluated.dmu_outputs(i)?;
+    template.fill_dmu_column_and_rhs(a_local, Some(a_rows_local), b_local, x_eval, y_eval);
+    template.build_self_init_basis(i, x_eval, y_eval, init_basis);
+
+    let fast = ws.solve_warm_basis_fast(
+        template.q,
+        a_local,
+        Some(a_rows_local),
+        b_local,
+        &template.c,
+        init_basis,
+        solver.config(),
+        false,
+    )?;
+    let is_self_eval = std::ptr::eq(evaluated, reference);
+    if fast.status == LpStatus::Optimal {
+        let mut score = match template.orientation {
+            Orientation::Input => fast.objective_value,
+            Orientation::Output => -fast.objective_value,
+        };
+        if score.is_finite() && score > 0.0 {
+            if is_self_eval {
+                score = clamp_self_score(score, template.orientation, solver.config().verify_tol);
+            }
+            return Ok(Some(score));
+        }
+    }
+
+    // Fallback to full Two-Phase Revised Simplex with Ruiz equilibration.
+    let lp = build_stage1_lp_problem(
+        reference,
+        x_eval,
+        y_eval,
+        template.orientation,
+        template.rts,
+        &template.in_inv,
+        &template.out_inv,
+    )?;
+    let sol = solver.solve(&lp)?;
+    match sol.status {
+        LpStatus::Optimal => {
+            let mut score = sol.objective_value;
+            if is_self_eval {
+                score = clamp_self_score(score, template.orientation, solver.config().verify_tol);
+            }
+            Ok(Some(score))
+        }
+        LpStatus::Infeasible | LpStatus::Unbounded => Ok(None),
+        LpStatus::MaxIterations => Err(BankdeaError::LpMaxIterations {
+            iterations: sol.iterations,
+            context: format!("Stage 1 DEA DMU {i}"),
+        }),
+        LpStatus::NumericalFailure => Err(BankdeaError::NumericalFailure(format!(
+            "Stage 1 DEA numerical failure at DMU {i}"
+        ))),
+    }
+}
+
+/// Solves two-stage CCR/BCC/NIRS/NDRS DEA across all DMUs in `dataset`.
+pub fn solve_dea(dataset: &DeaDataset, config: &DeaConfig) -> Result<DeaResult> {
+    validate_dea_config(config)?;
+    let n = dataset.n_dmus();
+    let m = dataset.n_inputs();
+    let s = dataset.n_outputs();
+    let solver = SimplexSolver::with_config(config.simplex.clone())?;
+    let template = ScaledStage1Template::from_reference(dataset, config.orientation, config.rts);
+    let stage2_tpl = if config.compute_slacks {
+        Some(ScaledStage2Template::from_stage1(dataset, &template))
+    } else {
+        None
+    };
+    let threads = resolve_num_threads(config.num_threads).min(n).max(1);
+
+    #[allow(clippy::too_many_arguments)]
+    let solve_one_dmu = |i: usize,
+                         a_local: &mut [f64],
+                         a_rows_local: &mut [f64],
+                         b_local: &mut [f64],
+                         init_basis: &mut [usize],
+                         ws: &mut StandardSimplexWorkspace,
+                         ws2: &mut Option<StandardSimplexWorkspace>,
+                         b2_local: &mut [f64]|
+     -> Result<DeaDmuResult> {
+        let x_eval = dataset.dmu_inputs(i)?;
+        let y_eval = dataset.dmu_outputs(i)?;
+        template.fill_dmu_column_and_rhs(a_local, Some(a_rows_local), b_local, x_eval, y_eval);
+        template.build_self_init_basis(i, x_eval, y_eval, init_basis);
+
+        let fast = ws.solve_warm_basis_fast(
+            template.q,
+            a_local,
+            Some(a_rows_local),
+            b_local,
+            &template.c,
+            init_basis,
+            solver.config(),
+            false,
+        )?;
+
+        let stage1 = if fast.status == LpStatus::Optimal {
+            let score = match config.orientation {
+                Orientation::Input => fast.objective_value,
+                Orientation::Output => -fast.objective_value,
+            };
+            let mut lambdas = vec![0.0_f64; n];
+            let mut in_slacks = vec![0.0_f64; m];
+            let mut out_slacks = vec![0.0_f64; s];
+            let slack_in_start = n + 1;
+            let slack_out_start = slack_in_start + m;
+            let basis = ws.basis();
+            let x_b = ws.x_b();
+            let pi = ws.pi();
+            for (k, &var) in basis.iter().enumerate() {
+                let val = x_b[k].max(0.0);
+                if var < n {
+                    lambdas[var] = val;
+                } else if var >= slack_in_start && var < slack_out_start {
+                    let r = var - slack_in_start;
+                    in_slacks[r] = val / template.in_inv[r];
+                } else if var >= slack_out_start && var < slack_out_start + s {
+                    let out_k = var - slack_out_start;
+                    out_slacks[out_k] = val / template.out_inv[out_k];
+                }
+            }
+            let mut input_multipliers = vec![0.0_f64; m];
+            for r in 0..m {
+                input_multipliers[r] = (-pi[r] * template.in_inv[r]).max(0.0);
+            }
+            let mut output_multipliers = vec![0.0_f64; s];
+            for k in 0..s {
+                output_multipliers[k] = (pi[m + k] * template.out_inv[k]).max(0.0);
+            }
+            let rts_intercept = if config.rts == ReturnsToScale::Crs {
+                0.0
+            } else {
+                -pi[m + s]
+            };
+
+            Stage1Solved {
+                score,
+                lambdas,
+                input_slacks: in_slacks,
+                output_slacks: out_slacks,
+                input_multipliers,
+                output_multipliers,
+                rts_intercept,
+            }
+        } else {
+            let lp = build_stage1_lp_problem(
+                dataset,
+                x_eval,
+                y_eval,
+                config.orientation,
+                config.rts,
+                &template.in_inv,
+                &template.out_inv,
+            )?;
+            let sol = solver.solve(&lp)?;
+            match sol.status {
+                LpStatus::Optimal => extract_stage1_from_full_solution(
+                    &sol,
+                    dataset,
+                    x_eval,
+                    y_eval,
+                    config.orientation,
+                    config.rts,
+                    &template.in_inv,
+                    &template.out_inv,
+                ),
+                LpStatus::Infeasible => {
+                    return Err(BankdeaError::LpInfeasible {
+                        context: format!("Stage 1 DEA DMU {i}"),
+                    });
+                }
+                LpStatus::Unbounded => {
+                    return Err(BankdeaError::LpUnbounded {
+                        context: format!("Stage 1 DEA DMU {i}"),
+                    });
+                }
+                LpStatus::MaxIterations => {
+                    return Err(BankdeaError::LpMaxIterations {
+                        iterations: sol.iterations,
+                        context: format!("Stage 1 DEA DMU {i}"),
+                    });
+                }
+                LpStatus::NumericalFailure => {
+                    return Err(BankdeaError::NumericalFailure(format!(
+                        "Stage 1 DEA numerical failure at DMU {i}"
+                    )));
+                }
+            }
+        };
+
+        let score = clamp_self_score(stage1.score, config.orientation, solver.config().verify_tol);
+        let (final_lambdas, input_slacks, output_slacks) =
+            if let (Some(tpl2), Some(ref mut w2)) = (stage2_tpl.as_ref(), ws2.as_mut()) {
+                tpl2.fill_rhs(b2_local, x_eval, y_eval, score);
+                let out2 = w2.solve_two_phase_flat(
+                    tpl2.q_struct,
+                    tpl2.q_total,
+                    &tpl2.a_base,
+                    Some(&tpl2.a_rows_struct),
+                    b2_local,
+                    &tpl2.c,
+                    &tpl2.init_basis,
+                    solver.config(),
+                )?;
+                if out2.status == LpStatus::Optimal {
+                    let mut lambdas = vec![0.0_f64; n];
+                    let mut s_in = vec![0.0_f64; m];
+                    let mut s_out = vec![0.0_f64; s];
+                    let b2 = w2.basis();
+                    let xb2 = w2.x_b();
+                    for (k, &var) in b2.iter().enumerate() {
+                        let val = xb2[k].max(0.0);
+                        if var < n {
+                            lambdas[var] = val;
+                        } else if var >= n && var < n + m {
+                            let r = var - n;
+                            s_in[r] = val / tpl2.in_inv[r];
+                        } else if var >= n + m && var < n + m + s {
+                            let ok = var - (n + m);
+                            s_out[ok] = val / tpl2.out_inv[ok];
+                        }
+                    }
+                    (lambdas, s_in, s_out)
+                } else {
+                    solve_stage2_slacks(dataset, i, score, config.orientation, config.rts, &solver)?
+                }
+            } else {
+                (stage1.lambdas, stage1.input_slacks, stage1.output_slacks)
+            };
+
+        let (input_targets, output_targets, peers) =
+            compute_targets_and_peers(dataset, &final_lambdas, config.peer_tol);
+        let total_slack = kahan_sum(&input_slacks) + kahan_sum(&output_slacks);
+        let mut scaled_slack = 0.0_f64;
+        for r in 0..m {
+            scaled_slack += input_slacks[r] * template.in_inv[r];
+        }
+        for k in 0..s {
+            scaled_slack += output_slacks[k] * template.out_inv[k];
+        }
+        let is_weakly_efficient = (score - 1.0).abs() <= config.efficiency_tol;
+        let is_strongly_efficient = is_weakly_efficient && scaled_slack <= config.slack_tol;
+        let shephard_distance = 1.0 / score;
+        let inefficiency_delta = match config.orientation {
+            Orientation::Input => 1.0 / score,
+            Orientation::Output => score,
+        };
+
+        Ok(DeaDmuResult {
+            dmu_index: i,
+            dmu_id: dataset.dmu_ids()[i].clone(),
+            score,
+            shephard_distance,
+            inefficiency_delta,
+            is_weakly_efficient,
+            is_strongly_efficient,
+            input_slacks,
+            output_slacks,
+            total_slack,
+            input_targets,
+            output_targets,
+            peers,
+            input_multipliers: stage1.input_multipliers,
+            output_multipliers: stage1.output_multipliers,
+            rts_intercept: stage1.rts_intercept,
+            scale_efficiency: None,
+            rts_classification: None,
+        })
+    };
+
+    let mut dmus: Vec<DeaDmuResult> = if threads <= 1 || n < 4 {
+        let mut a_local = template.clone_matrix();
+        let mut a_rows_local = template.clone_rows_matrix();
+        let mut b_local = vec![0.0_f64; template.p];
+        let mut init_basis = vec![0usize; template.p];
+        let mut ws = StandardSimplexWorkspace::new(template.p, template.q);
+        let mut ws2 = stage2_tpl
+            .as_ref()
+            .map(|t| StandardSimplexWorkspace::new(t.p, t.q_total));
+        let mut b2_local = vec![0.0_f64; template.p];
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(solve_one_dmu(
+                i,
+                &mut a_local,
+                &mut a_rows_local,
+                &mut b_local,
+                &mut init_basis,
+                &mut ws,
+                &mut ws2,
+                &mut b2_local,
+            )?);
+        }
+        out
+    } else {
+        let chunk_size = n.div_ceil(threads);
+        let mut buckets: Vec<Vec<DeaDmuResult>> = vec![Vec::new(); threads];
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(threads);
+            for (tid, bucket) in buckets.iter_mut().enumerate() {
+                let start = tid * chunk_size;
+                if start >= n {
+                    continue;
+                }
+                let end = (start + chunk_size).min(n);
+                let solve_ref = &solve_one_dmu;
+                let template_ref = &template;
+                let stage2_ref = &stage2_tpl;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let mut a_local = template_ref.clone_matrix();
+                    let mut a_rows_local = template_ref.clone_rows_matrix();
+                    let mut b_local = vec![0.0_f64; template_ref.p];
+                    let mut init_basis = vec![0usize; template_ref.p];
+                    let mut ws = StandardSimplexWorkspace::new(template_ref.p, template_ref.q);
+                    let mut ws2 = stage2_ref
+                        .as_ref()
+                        .map(|t| StandardSimplexWorkspace::new(t.p, t.q_total));
+                    let mut b2_local = vec![0.0_f64; template_ref.p];
+                    bucket.reserve(end - start);
+                    for i in start..end {
+                        bucket.push(solve_ref(
+                            i,
+                            &mut a_local,
+                            &mut a_rows_local,
+                            &mut b_local,
+                            &mut init_basis,
+                            &mut ws,
+                            &mut ws2,
+                            &mut b2_local,
+                        )?);
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(BankdeaError::NumericalFailure(
+                            "worker thread panicked during solve_dea".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let mut out = Vec::with_capacity(n);
+        for b in buckets {
+            out.extend(b);
+        }
+        out
+    };
+
+    if config.compute_rts_classification {
+        let known_scores: Vec<f64> = dmus.iter().map(|d| d.score).collect();
+        let scale_res = solve_scale_efficiency_with_known(
+            dataset,
+            config.orientation,
+            config,
+            Some((config.rts, &known_scores)),
+        )?;
+        for (dmu, se) in dmus.iter_mut().zip(scale_res.iter()) {
+            dmu.scale_efficiency = Some(se.scale_efficiency);
+            dmu.rts_classification = Some(se.rts);
+        }
+    }
+
+    let scores: Vec<f64> = dmus.iter().map(|d| d.score).collect();
+    let mean_score = kahan_sum(&scores) / (n as f64);
+    let geometric_mean_score = geometric_mean(&scores)?;
+    let n_weakly_efficient = dmus.iter().filter(|d| d.is_weakly_efficient).count();
+    let n_strongly_efficient = dmus.iter().filter(|d| d.is_strongly_efficient).count();
+
+    Ok(DeaResult {
+        orientation: config.orientation,
+        rts: config.rts,
+        dmus,
+        mean_score,
+        geometric_mean_score,
+        n_weakly_efficient,
+        n_strongly_efficient,
+    })
+}
+
+/// Evaluates Stage 1 radial Farrell scores of each DMU in `evaluated` against the
+/// production frontier spanned by `reference` (used for cross-period Malmquist distance
+/// functions and bootstrap pseudo-frontiers).
+///
+/// Returns `None` for any DMU whose cross-frontier LP is infeasible (e.g., under VRS
+/// or semi-positive mixed-period evaluation).
+pub fn solve_dea_against_reference(
+    evaluated: &DeaDataset,
+    reference: &DeaDataset,
+    config: &DeaConfig,
+) -> Result<Vec<Option<f64>>> {
+    validate_dea_config(config)?;
+    if evaluated.n_inputs() != reference.n_inputs() {
+        return Err(BankdeaError::DimensionMismatch {
+            expected: reference.n_inputs(),
+            actual: evaluated.n_inputs(),
+            context: "solve_dea_against_reference inputs",
+        });
+    }
+    if evaluated.n_outputs() != reference.n_outputs() {
+        return Err(BankdeaError::DimensionMismatch {
+            expected: reference.n_outputs(),
+            actual: evaluated.n_outputs(),
+            context: "solve_dea_against_reference outputs",
+        });
+    }
+
+    let n_eval = evaluated.n_dmus();
+    let solver = SimplexSolver::with_config(config.simplex.clone())?;
+    let template = ScaledStage1Template::from_reference(reference, config.orientation, config.rts);
+    let p = template.p;
+    let m = template.m;
+    let s = template.s;
+    let q_struct = template.q;
+    let has_rts_row = config.rts != ReturnsToScale::Crs;
+    let rts_needs_art = matches!(config.rts, ReturnsToScale::Vrs | ReturnsToScale::Ndrs);
+    let n_art = s + usize::from(rts_needs_art);
+    let q_total = q_struct + n_art;
+
+    // Extend flat column-major template with unit artificial columns for Phase I.
+    let mut a_two_phase = Vec::with_capacity(p * q_total);
+    a_two_phase.extend_from_slice(&template.a_base);
+    a_two_phase.resize(p * q_total, 0.0);
+    let mut init_basis = vec![0usize; p];
+    let slack_in_start = template.n_ref + 1;
+    for (r, slot) in init_basis.iter_mut().enumerate().take(m) {
+        *slot = slack_in_start + r;
+    }
+    for k in 0..s {
+        let art_col = q_struct + k;
+        a_two_phase[art_col * p + m + k] = 1.0;
+        init_basis[m + k] = art_col;
+    }
+    if has_rts_row {
+        if rts_needs_art {
+            let art_col = q_struct + s;
+            a_two_phase[art_col * p + m + s] = 1.0;
+            init_basis[m + s] = art_col;
+        } else {
+            init_basis[m + s] = slack_in_start + m + s;
+        }
+    }
+
+    let threads = resolve_num_threads(config.num_threads).min(n_eval).max(1);
+    let mut out = vec![None; n_eval];
+
+    let eval_one = |i: usize,
+                    a_local: &mut [f64],
+                    a_rows_local: &mut [f64],
+                    b_local: &mut [f64],
+                    ws: &mut StandardSimplexWorkspace|
+     -> Result<Option<f64>> {
+        let x_eval = evaluated.dmu_inputs(i)?;
+        let y_eval = evaluated.dmu_outputs(i)?;
+        template.fill_dmu_column_and_rhs(a_local, Some(a_rows_local), b_local, x_eval, y_eval);
+
+        let fast = ws.solve_two_phase_flat(
+            q_struct,
+            q_total,
+            a_local,
+            Some(a_rows_local),
+            b_local,
+            &template.c,
+            &init_basis,
+            solver.config(),
+        )?;
+        if fast.status == LpStatus::Optimal {
+            let score = match config.orientation {
+                Orientation::Input => fast.objective_value,
+                Orientation::Output => -fast.objective_value,
+            };
+            if score.is_finite() && score > 0.0 {
+                return Ok(Some(score));
+            }
+        }
+
+        // Exact fallback with Ruiz equilibration (guards ill-conditioned LPs against false infeasibility).
+        let lp = build_stage1_lp_problem(
+            reference,
+            x_eval,
+            y_eval,
+            config.orientation,
+            config.rts,
+            &template.in_inv,
+            &template.out_inv,
+        )?;
+        let sol = solver.solve(&lp)?;
+        match sol.status {
+            LpStatus::Optimal => {
+                if sol.objective_value.is_finite() && sol.objective_value > 0.0 {
+                    Ok(Some(sol.objective_value))
+                } else {
+                    Ok(None)
+                }
+            }
+            LpStatus::Infeasible | LpStatus::Unbounded => Ok(None),
+            LpStatus::MaxIterations => Err(BankdeaError::LpMaxIterations {
+                iterations: sol.iterations,
+                context: format!("cross-frontier DEA DMU {i}"),
+            }),
+            LpStatus::NumericalFailure => Err(BankdeaError::NumericalFailure(format!(
+                "cross-frontier DEA numerical failure at DMU {i}"
+            ))),
+        }
+    };
+
+    if threads <= 1 || n_eval < 8 {
+        let mut a_local = a_two_phase;
+        let mut a_rows_local = template.clone_rows_matrix();
+        let mut b_local = vec![0.0_f64; p];
+        let mut ws = StandardSimplexWorkspace::new(p, q_total);
+        for (i, slot) in out.iter_mut().enumerate().take(n_eval) {
+            *slot = eval_one(i, &mut a_local, &mut a_rows_local, &mut b_local, &mut ws)?;
+        }
+        return Ok(out);
+    }
+
+    let chunk_size = n_eval.div_ceil(threads);
+    let a_tpl_ref = &a_two_phase;
+    let template_ref = &template;
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(threads);
+        for (tid, out_chunk) in out.chunks_mut(chunk_size).enumerate() {
+            let start = tid * chunk_size;
+            let eval_ref = &eval_one;
+            handles.push(scope.spawn(move || -> Result<()> {
+                let mut a_local = a_tpl_ref.clone();
+                let mut a_rows_local = template_ref.clone_rows_matrix();
+                let mut b_local = vec![0.0_f64; p];
+                let mut ws = StandardSimplexWorkspace::new(p, q_total);
+                for (offset, slot) in out_chunk.iter_mut().enumerate() {
+                    *slot = eval_ref(
+                        start + offset,
+                        &mut a_local,
+                        &mut a_rows_local,
+                        &mut b_local,
+                        &mut ws,
+                    )?;
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(BankdeaError::NumericalFailure(
+                        "worker thread panicked during solve_dea_against_reference".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    Ok(out)
+}
+
+/// Computes CRS, VRS, and NIRS efficiency scores, scale efficiency $\text{SE}_i$,
+/// and Färe–Grosskopf–Lovell returns-to-scale classification for every DMU.
+pub fn solve_scale_efficiency(
+    dataset: &DeaDataset,
+    orientation: Orientation,
+    config: &DeaConfig,
+) -> Result<Vec<ScaleEfficiencyResult>> {
+    solve_scale_efficiency_with_known(dataset, orientation, config, None)
+}
+
+fn solve_scale_efficiency_with_known(
+    dataset: &DeaDataset,
+    orientation: Orientation,
+    config: &DeaConfig,
+    known: Option<(ReturnsToScale, &[f64])>,
+) -> Result<Vec<ScaleEfficiencyResult>> {
+    validate_dea_config(config)?;
+    let n = dataset.n_dmus();
+    let get_scores = |rts: ReturnsToScale, label: &str| -> Result<Vec<f64>> {
+        if let Some((known_rts, vals)) = known {
+            if known_rts == rts && vals.len() == n {
+                return Ok(vals.to_vec());
+            }
+        }
+        let opt = solve_stage1_scores_with_self_basis(
+            dataset,
+            dataset,
+            orientation,
+            rts,
+            &config.simplex,
+            config.num_threads,
+        )?;
+        let mut out = Vec::with_capacity(n);
+        for (i, v) in opt.into_iter().enumerate() {
+            out.push(v.ok_or_else(|| BankdeaError::LpInfeasible {
+                context: format!("{label} scale efficiency DMU {i}"),
+            })?);
+        }
+        Ok(out)
+    };
+
+    let crs_scores = get_scores(ReturnsToScale::Crs, "CRS")?;
+    let vrs_scores = get_scores(ReturnsToScale::Vrs, "VRS")?;
+    let nirs_scores = get_scores(ReturnsToScale::Nirs, "NIRS")?;
+
+    let ids = dataset.dmu_ids();
+    let mut results = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let crs = crs_scores[i];
+        let vrs = vrs_scores[i];
+        let nirs = nirs_scores[i];
+
+        let raw_se = match orientation {
+            Orientation::Input => crs / vrs,
+            Orientation::Output => vrs / crs,
+        };
+        let scale_efficiency = raw_se.clamp(0.0, 1.0);
+
+        let rts = if (scale_efficiency - 1.0).abs() <= config.rts_tol {
+            RtsClassification::Constant
+        } else if (vrs - nirs).abs() <= config.rts_tol {
+            RtsClassification::Decreasing
+        } else {
+            RtsClassification::Increasing
+        };
+
+        results.push(ScaleEfficiencyResult {
+            dmu_index: i,
+            dmu_id: ids[i].clone(),
+            crs_score: crs,
+            vrs_score: vrs,
+            nirs_score: nirs,
+            scale_efficiency,
+            rts,
+        });
+    }
+
+    Ok(results)
+}
+
+/// Parametric Returns-to-Scale $F$-test diagnostics (Banker 1993, *Management Science*).
+///
+/// Tests $H_0: \text{CRS}$ against $H_1: \text{VRS}$ under both exponential and half-normal
+/// inefficiency distribution assumptions on $\hat{\delta}_i - 1 \ge 0$.
+#[derive(Debug, Clone)]
+pub struct BankerRtsTestResult {
+    /// Number of DMUs $N$.
+    pub n_dmus: usize,
+    /// Exponential inefficiency $F$-statistic $\sum(\hat{\delta}_i^{\text{CRS}} - 1) / \sum(\hat{\delta}_i^{\text{VRS}} - 1) \sim F_{2N, 2N}$.
+    pub f_stat_exponential: f64,
+    /// Degrees of freedom $(2N, 2N)$ for the exponential RTS test.
+    pub df_exponential: (usize, usize),
+    /// Upper-tail $p$-value for the exponential RTS test.
+    pub p_value_exponential: f64,
+    /// Half-normal inefficiency $F$-statistic $\sum(\hat{\delta}_i^{\text{CRS}} - 1)^2 / \sum(\hat{\delta}_i^{\text{VRS}} - 1)^2 \sim F_{N, N}$.
+    pub f_stat_half_normal: f64,
+    /// Degrees of freedom $(N, N)$ for the half-normal RTS test.
+    pub df_half_normal: (usize, usize),
+    /// Upper-tail $p$-value for the half-normal RTS test.
+    pub p_value_half_normal: f64,
+}
+
+/// Computes Banker's (1993) parametric exponential and half-normal $F$-tests for
+/// Constant vs. Variable Returns to Scale ($H_0: \text{CRS}$ vs $H_1: \text{VRS}$).
+pub fn test_rts_banker(
+    dataset: &DeaDataset,
+    orientation: Orientation,
+    config: &DeaConfig,
+) -> Result<BankerRtsTestResult> {
+    validate_dea_config(config)?;
+    let n = dataset.n_dmus();
+    if n < 2 {
+        return Err(BankdeaError::InsufficientObservations {
+            required: 2,
+            actual: n,
+            context: "test_rts_banker",
+        });
+    }
+    // Banker (1993) requires only CRS and VRS radial efficiency scores (no NIRS needed).
+    let crs_opt = solve_stage1_scores_with_self_basis(
+        dataset,
+        dataset,
+        orientation,
+        ReturnsToScale::Crs,
+        &config.simplex,
+        config.num_threads,
+    )?;
+    let vrs_opt = solve_stage1_scores_with_self_basis(
+        dataset,
+        dataset,
+        orientation,
+        ReturnsToScale::Vrs,
+        &config.simplex,
+        config.num_threads,
+    )?;
+
+    let mut crs_l1 = Vec::with_capacity(n);
+    let mut vrs_l1 = Vec::with_capacity(n);
+    let mut crs_l2 = Vec::with_capacity(n);
+    let mut vrs_l2 = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let crs_score = crs_opt[i].ok_or_else(|| BankdeaError::LpInfeasible {
+            context: format!("Banker RTS CRS DMU {i}"),
+        })?;
+        let vrs_score = vrs_opt[i].ok_or_else(|| BankdeaError::LpInfeasible {
+            context: format!("Banker RTS VRS DMU {i}"),
+        })?;
+        let d_crs = match orientation {
+            Orientation::Input => (1.0 / crs_score - 1.0).max(0.0),
+            Orientation::Output => (crs_score - 1.0).max(0.0),
+        };
+        let d_vrs = match orientation {
+            Orientation::Input => (1.0 / vrs_score - 1.0).max(0.0),
+            Orientation::Output => (vrs_score - 1.0).max(0.0),
+        };
+        crs_l1.push(d_crs);
+        vrs_l1.push(d_vrs);
+        crs_l2.push(d_crs * d_crs);
+        vrs_l2.push(d_vrs * d_vrs);
+    }
+
+    let num_exp = kahan_sum(&crs_l1);
+    let den_exp = kahan_sum(&vrs_l1);
+    let f_stat_exponential = if den_exp > 1e-15 {
+        (num_exp / den_exp).max(1.0)
+    } else if num_exp <= 1e-15 {
+        1.0
+    } else {
+        1e15
+    };
+    let p_value_exponential = f_dist_sf(f_stat_exponential, (2 * n) as f64, (2 * n) as f64)?;
+
+    let num_hn = kahan_sum(&crs_l2);
+    let den_hn = kahan_sum(&vrs_l2);
+    let f_stat_half_normal = if den_hn > 1e-15 {
+        (num_hn / den_hn).max(1.0)
+    } else if num_hn <= 1e-15 {
+        1.0
+    } else {
+        1e15
+    };
+    let p_value_half_normal = f_dist_sf(f_stat_half_normal, n as f64, n as f64)?;
+
+    Ok(BankerRtsTestResult {
+        n_dmus: n,
+        f_stat_exponential,
+        df_exponential: (2 * n, 2 * n),
+        p_value_exponential,
+        f_stat_half_normal,
+        df_half_normal: (n, n),
+        p_value_half_normal,
+    })
+}
+
+/// Output of a two-group Monte Carlo permutation test on DEA efficiency scores.
+#[derive(Debug, Clone)]
+pub struct PermutationTestResult {
+    /// Sample size of Group A (`group_b == false`).
+    pub n_group_a: usize,
+    /// Sample size of Group B (`group_b == true`).
+    pub n_group_b: usize,
+    /// Arithmetic mean score of Group A.
+    pub mean_group_a: f64,
+    /// Arithmetic mean score of Group B.
+    pub mean_group_b: f64,
+    /// Observed mean difference $\bar{s}_A - \bar{s}_B$.
+    pub observed_diff: f64,
+    /// Standard deviation of the null permutation difference distribution.
+    pub permutation_std_err: f64,
+    /// Exact finite-sample two-sided randomization $p$-value $(1 + \#\{|\Delta_b^*| \ge |\Delta_{\text{obs}}|\}) / (B + 1)$.
+    pub p_value_two_sided: f64,
+    /// Number of random permutations evaluated.
+    pub permutations: usize,
+}
+
+/// Runs a deterministic two-sample randomization / permutation test comparing mean
+/// DEA efficiency scores between Group A (`is_group_b[i] == false`) and Group B (`is_group_b[i] == true`).
+pub fn permutation_test_group_efficiency(
+    scores: &[f64],
+    is_group_b: &[bool],
+    permutations: usize,
+    seed: u64,
+) -> Result<PermutationTestResult> {
+    if scores.len() != is_group_b.len() {
+        return Err(BankdeaError::DimensionMismatch {
+            expected: scores.len(),
+            actual: is_group_b.len(),
+            context: "permutation_test_group_efficiency",
+        });
+    }
+    if permutations == 0 {
+        return Err(BankdeaError::InvalidConfig(
+            "permutations must be strictly positive".to_string(),
+        ));
+    }
+    for &s in scores {
+        if !s.is_finite() {
+            return Err(BankdeaError::NonFiniteValue {
+                context: "permutation_test_group_efficiency scores",
+            });
+        }
+    }
+
+    let n = scores.len();
+    let n_b = is_group_b.iter().filter(|&&b| b).count();
+    let n_a = n - n_b;
+    if n_a == 0 || n_b == 0 {
+        return Err(BankdeaError::InsufficientObservations {
+            required: 1,
+            actual: n_a.min(n_b),
+            context: "permutation_test_group_efficiency subgroup count",
+        });
+    }
+
+    let total_sum = kahan_sum(scores);
+    let mut sum_b = 0.0_f64;
+    let mut comp_b = 0.0_f64;
+    for (&s, &flag) in scores.iter().zip(is_group_b.iter()) {
+        if flag {
+            let t = sum_b + s;
+            if sum_b.abs() >= s.abs() {
+                comp_b += (sum_b - t) + s;
+            } else {
+                comp_b += (s - t) + sum_b;
+            }
+            sum_b = t;
+        }
+    }
+    sum_b += comp_b;
+    let sum_a = total_sum - sum_b;
+    let inv_na = 1.0 / (n_a as f64);
+    let inv_nb = 1.0 / (n_b as f64);
+    let mean_a = sum_a * inv_na;
+    let mean_b = sum_b * inv_nb;
+    let observed_diff = mean_a - mean_b;
+    let abs_obs = observed_diff.abs() - 1e-15;
+
+    let threads = resolve_num_threads(0).min(permutations / 256).max(1);
+    let mut all_diffs = vec![0.0_f64; permutations];
+    let mut extreme_count = 0usize;
+
+    if threads <= 1 {
+        let mut perm_scores = scores.to_vec();
+        for (rep, diff_slot) in all_diffs.iter_mut().enumerate() {
+            let mut rng = Xoshiro256StarStar::for_replication(seed, 0x5045_524D_5445_5354, rep);
+            perm_scores.copy_from_slice(scores);
+            rng.shuffle(&mut perm_scores)?;
+            let perm_sum_b = kahan_sum(&perm_scores[..n_b]);
+            let perm_sum_a = total_sum - perm_sum_b;
+            let diff = perm_sum_a * inv_na - perm_sum_b * inv_nb;
+            *diff_slot = diff;
+            if diff.abs() >= abs_obs {
+                extreme_count += 1;
+            }
+        }
+    } else {
+        let chunk_size = permutations.div_ceil(threads);
+        let mut chunk_extremes = vec![0usize; threads];
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(threads);
+            for (tid, (diff_chunk, ext_slot)) in all_diffs
+                .chunks_mut(chunk_size)
+                .zip(chunk_extremes.iter_mut())
+                .enumerate()
+            {
+                let start = tid * chunk_size;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let mut perm_scores = scores.to_vec();
+                    let mut local_ext = 0usize;
+                    for (offset, diff_slot) in diff_chunk.iter_mut().enumerate() {
+                        let mut rng = Xoshiro256StarStar::for_replication(
+                            seed,
+                            0x5045_524D_5445_5354,
+                            start + offset,
+                        );
+                        perm_scores.copy_from_slice(scores);
+                        rng.shuffle(&mut perm_scores)?;
+                        let perm_sum_b = kahan_sum(&perm_scores[..n_b]);
+                        let perm_sum_a = total_sum - perm_sum_b;
+                        let diff = perm_sum_a * inv_na - perm_sum_b * inv_nb;
+                        *diff_slot = diff;
+                        if diff.abs() >= abs_obs {
+                            local_ext += 1;
+                        }
+                    }
+                    *ext_slot = local_ext;
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(BankdeaError::NumericalFailure(
+                            "worker thread panicked during permutation test".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        extreme_count = chunk_extremes.into_iter().sum();
+    }
+
+    let mut acc = WelfordAccumulator::new();
+    for &d in &all_diffs {
+        acc.push(d);
+    }
+
+    let permutation_std_err = acc.sample_variance().unwrap_or(0.0).sqrt();
+    let p_value_two_sided = ((extreme_count + 1) as f64) / ((permutations + 1) as f64);
+
+    Ok(PermutationTestResult {
+        n_group_a: n_a,
+        n_group_b: n_b,
+        mean_group_a: mean_a,
+        mean_group_b: mean_b,
+        observed_diff,
+        permutation_std_err,
+        p_value_two_sided,
+        permutations,
+    })
+}
