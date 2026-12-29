@@ -456,7 +456,12 @@ bankdea-rs/
 │   └── parity_summary.json     # Full 11-suite Rust vs Python/HiGHS parity & b2 1T/16T scaling
 ├── docs/
 │   ├── MATH_SPEC.md            # Complete mathematical derivations & references
-│   └── DATA_PROVENANCE.md      # FDIC/FFIEC Call Report schema & slice verification
+│   ├── DATA_PROVENANCE.md      # FDIC/FFIEC Call Report schema & slice verification
+│   ├── PHD_GUIDE.md            # PhD econometrics guide, Monte Carlo & migration tables
+│   └── EMPIRICAL_RESULTS.md    # Real FDIC Call Reports + SOD HHI empirical replication
+├── examples/
+│   ├── phd_replication.rs      # Monte Carlo size/power + worked FDIC replication
+│   └── real_data_analysis.py   # End-to-end real FDIC/SOD empirical runner via `bankdea` CLI
 ├── wrappers/
 │   ├── python/bankdea_py.py    # Zero-extra-crate Python + NumPy wrapper & doctests
 │   ├── r/bankdea.R             # Zero-extra-crate R + data.table::fwrite wrapper

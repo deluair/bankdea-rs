@@ -7,8 +7,8 @@ use crate::error::{BankdeaError, Result};
 use crate::linalg::{f_dist_sf, geometric_mean, kahan_sum, WelfordAccumulator};
 use crate::rng::Xoshiro256StarStar;
 use crate::simplex::{
-    ConstraintSense, LpProblem, LpSense, LpStatus, SimplexConfig, SimplexSolver,
-    StandardSimplexWorkspace,
+    ConstraintSense, DeaAnalyticBasis, LpProblem, LpSense, LpStatus, SimplexConfig, SimplexSolver,
+    StandardSimplexWorkspace, ACTIVE_CAP,
 };
 
 /// Radial projection orientation of a DEA model.
@@ -355,41 +355,22 @@ impl ScaledStage1Template {
         }
     }
 
-    /// Builds a thread-local copy of the column-major matrix so each thread can mutate
-    /// only column `n_ref` (the radial variable) per DMU without reallocating.
-    fn clone_matrix(&self) -> Vec<f64> {
-        self.a_base.clone()
-    }
-
-    fn clone_rows_matrix(&self) -> Vec<f64> {
-        self.a_rows_base.clone()
-    }
-
-    fn fill_dmu_column_and_rhs(
+    fn fill_radial_col_and_rhs(
         &self,
-        a_local: &mut [f64],
-        a_rows_local: Option<&mut [f64]>,
+        radial_col: &mut [f64],
         b_local: &mut [f64],
         x_eval: &[f64],
         y_eval: &[f64],
     ) {
-        let p = self.p;
-        let q = self.q;
         let m = self.m;
         let s = self.s;
-        let col_radial = self.n_ref;
-        let col_off = col_radial * p;
-        for v in &mut a_local[col_off..col_off + p] {
-            *v = 0.0;
-        }
-        for v in b_local.iter_mut() {
-            *v = 0.0;
-        }
+        radial_col.fill(0.0);
+        b_local.fill(0.0);
 
         match self.orientation {
             Orientation::Input => {
                 for r in 0..m {
-                    a_local[col_off + r] = -x_eval[r] * self.in_inv[r];
+                    radial_col[r] = -x_eval[r] * self.in_inv[r];
                 }
                 for k in 0..s {
                     b_local[m + k] = y_eval[k] * self.out_inv[k];
@@ -400,19 +381,146 @@ impl ScaledStage1Template {
                     b_local[r] = x_eval[r] * self.in_inv[r];
                 }
                 for k in 0..s {
-                    a_local[col_off + m + k] = -y_eval[k] * self.out_inv[k];
+                    radial_col[m + k] = -y_eval[k] * self.out_inv[k];
                 }
             }
         }
         if self.rts != ReturnsToScale::Crs {
             b_local[m + s] = 1.0;
         }
+    }
 
-        if let Some(a_rows) = a_rows_local {
-            for r in 0..p {
-                a_rows[r * q + col_radial] = a_local[col_off + r];
+    /// Constructs an exact zero-Phase-I primal-feasible CRS basis for evaluating `(x_eval, y_eval)`
+    /// against an arbitrary positive reference DMU `j0` in `reference` (e.g., Malmquist mixed-period LPs).
+    fn build_crs_cross_basis(
+        &self,
+        j0: usize,
+        x_ref_j0: &[f64],
+        y_ref_j0: &[f64],
+        x_eval: &[f64],
+        y_eval: &[f64],
+        init_basis: &mut [usize],
+    ) -> Option<DeaAnalyticBasis> {
+        if self.rts != ReturnsToScale::Crs {
+            return None;
+        }
+        let m = self.m;
+        let s = self.s;
+        let col_radial = self.n_ref;
+        let slack_in_start = self.n_ref + 1;
+        let slack_out_start = slack_in_start + m;
+
+        let (r0, k0) = match self.orientation {
+            Orientation::Input => {
+                let mut best_k = 0usize;
+                let mut max_y_ratio = -1.0_f64;
+                for k in 0..s {
+                    let ye = y_eval[k];
+                    let yr = y_ref_j0[k];
+                    if ye > 0.0 {
+                        if yr <= 0.0 {
+                            return None;
+                        }
+                        let ratio = ye / yr;
+                        if ratio > max_y_ratio {
+                            max_y_ratio = ratio;
+                            best_k = k;
+                        }
+                    }
+                }
+                if max_y_ratio <= 0.0 || !max_y_ratio.is_finite() {
+                    return None;
+                }
+                let mut best_r = 0usize;
+                let mut max_x_ratio = -1.0_f64;
+                for r in 0..m {
+                    let xr = x_ref_j0[r];
+                    let xe = x_eval[r];
+                    if xr > 0.0 {
+                        if xe <= 0.0 {
+                            return None;
+                        }
+                        let ratio = (max_y_ratio * xr) / xe;
+                        if ratio > max_x_ratio {
+                            max_x_ratio = ratio;
+                            best_r = r;
+                        }
+                    }
+                }
+                if max_x_ratio <= 0.0 || !max_x_ratio.is_finite() {
+                    return None;
+                }
+                (best_r, best_k)
+            }
+            Orientation::Output => {
+                let mut best_r = 0usize;
+                let mut min_x_ratio = f64::INFINITY;
+                for r in 0..m {
+                    let xr = x_ref_j0[r];
+                    let xe = x_eval[r];
+                    if xr > 0.0 {
+                        if xe <= 0.0 {
+                            return None;
+                        }
+                        let ratio = xe / xr;
+                        if ratio < min_x_ratio {
+                            min_x_ratio = ratio;
+                            best_r = r;
+                        }
+                    }
+                }
+                if !min_x_ratio.is_finite() || min_x_ratio <= 0.0 {
+                    return None;
+                }
+                let mut best_k = 0usize;
+                let mut min_y_ratio = f64::INFINITY;
+                for k in 0..s {
+                    let ye = y_eval[k];
+                    let yr = y_ref_j0[k];
+                    if ye > 0.0 {
+                        if yr <= 0.0 {
+                            return None;
+                        }
+                        let ratio = (min_x_ratio * yr) / ye;
+                        if ratio < min_y_ratio {
+                            min_y_ratio = ratio;
+                            best_k = k;
+                        }
+                    }
+                }
+                if !min_y_ratio.is_finite() || min_y_ratio <= 0.0 {
+                    return None;
+                }
+                (best_r, best_k)
+            }
+        };
+
+        let mut pos = 0usize;
+        init_basis[pos] = col_radial;
+        pos += 1;
+        init_basis[pos] = j0;
+        pos += 1;
+        for r in 0..m {
+            if r != r0 {
+                init_basis[pos] = slack_in_start + r;
+                pos += 1;
             }
         }
+        for k in 0..s {
+            if k != k0 {
+                init_basis[pos] = slack_out_start + k;
+                pos += 1;
+            }
+        }
+        Some(DeaAnalyticBasis {
+            is_input: self.orientation == Orientation::Input,
+            has_rts_row: false,
+            m,
+            s,
+            r0,
+            k0,
+            ref_col_idx: j0,
+        })
     }
 
     /// Constructs the exact, always-invertible zero-Phase-I starting basis when DMU `self_ref_idx`
@@ -424,7 +532,7 @@ impl ScaledStage1Template {
         x_eval: &[f64],
         y_eval: &[f64],
         init_basis: &mut [usize],
-    ) {
+    ) -> DeaAnalyticBasis {
         let m = self.m;
         let s = self.s;
         let col_radial = self.n_ref;
@@ -496,6 +604,15 @@ impl ScaledStage1Template {
                     }
                 }
             }
+        }
+        DeaAnalyticBasis {
+            is_input: self.orientation == Orientation::Input,
+            has_rts_row: self.rts != ReturnsToScale::Crs,
+            m,
+            s,
+            r0,
+            k0,
+            ref_col_idx: self_ref_idx,
         }
     }
 }
@@ -793,6 +910,50 @@ fn solve_stage2_slacks(
     )))
 }
 
+fn compute_targets_and_peers_from_basis(
+    dataset: &DeaDataset,
+    basis: &[usize],
+    x_b: &[f64],
+    peer_tol: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<PeerWeight>) {
+    let n = dataset.n_dmus();
+    let m = dataset.n_inputs();
+    let s = dataset.n_outputs();
+    let x_all = dataset.inputs_slice();
+    let y_all = dataset.outputs_slice();
+    let ids = dataset.dmu_ids();
+
+    let mut input_targets = vec![0.0_f64; m];
+    let mut output_targets = vec![0.0_f64; s];
+    let mut peers = Vec::with_capacity(basis.len());
+
+    for (&var, &raw_w) in basis.iter().zip(x_b.iter()) {
+        if var < n {
+            let w = raw_w.max(0.0);
+            if w > 0.0 {
+                let x_row = &x_all[var * m..(var + 1) * m];
+                for r in 0..m {
+                    input_targets[r] += w * x_row[r];
+                }
+                let y_row = &y_all[var * s..(var + 1) * s];
+                for k in 0..s {
+                    output_targets[k] += w * y_row[k];
+                }
+                if w > peer_tol {
+                    peers.push(PeerWeight {
+                        dmu_index: var,
+                        dmu_id: ids[var].clone(),
+                        weight: w,
+                    });
+                }
+            }
+        }
+    }
+    peers.sort_unstable_by_key(|p| p.dmu_index);
+
+    (input_targets, output_targets, peers)
+}
+
 fn compute_targets_and_peers(
     dataset: &DeaDataset,
     lambdas: &[f64],
@@ -997,12 +1158,17 @@ pub(crate) struct BootstrapDeaWorkspace {
     q: usize,
     orientation: Orientation,
     rts: ReturnsToScale,
+    initialized: bool,
     in_max: Vec<f64>,
     out_max: Vec<f64>,
     in_inv: Vec<f64>,
     out_inv: Vec<f64>,
+    x_col_sq: Vec<f64>,
+    y_col_sq: Vec<f64>,
+    inv_norm_buf: Vec<f64>,
     a_cols: Vec<f64>,
     a_rows: Vec<f64>,
+    radial_col: Vec<f64>,
     b_local: Vec<f64>,
     c: Vec<f64>,
     init_basis: Vec<usize>,
@@ -1069,10 +1235,12 @@ impl BootstrapDeaWorkspace {
                 seed_active.push(col);
             }
         }
-        for col in n..q {
+        for col in (n + 1)..q {
             seed_active.push(col);
         }
 
+        let mut ws = StandardSimplexWorkspace::new(p, q);
+        ws.set_dea_pricing_structure(n, has_rts_row.then_some(m + s));
         let solver = SimplexSolver::with_config(simplex_config.clone())?;
 
         Ok(Self {
@@ -1083,30 +1251,42 @@ impl BootstrapDeaWorkspace {
             q,
             orientation,
             rts,
+            initialized: false,
             in_max: vec![0.0_f64; m],
             out_max: vec![0.0_f64; s],
             in_inv: vec![1.0_f64; m],
             out_inv: vec![1.0_f64; s],
+            x_col_sq: vec![0.0_f64; n],
+            y_col_sq: vec![0.0_f64; n],
+            inv_norm_buf: vec![1.0_f64; q],
             a_cols,
             a_rows,
+            radial_col: vec![0.0_f64; p],
             b_local: vec![0.0_f64; p],
             c,
             init_basis: vec![0usize; p],
             seed_active,
-            ws: StandardSimplexWorkspace::new(p, q),
+            ws,
             solver,
         })
     }
 
-    /// Evaluates Stage 1 radial scores of `(eval_x, eval_y)` against `(ref_x, ref_y)`
-    /// into `out_scores[..n]` (`f64::NAN` if infeasible), performing zero heap allocations
-    /// on the fast path.
-    pub(crate) fn evaluate_into(
+    /// Accelerated Stage 1 radial score evaluation of `(eval_x, eval_y)` against `(ref_x, ref_y)`
+    /// into `out_scores[..n]` (`f64::NAN` if infeasible), supporting per-DMU optimal warm-start
+    /// bases (`warm_bases`, flat `n * p`, automatically falling back to `self_init_basis` when
+    /// infeasible in the perturbed pseudo-dataset) and per-replication pseudo-frontier active
+    /// seeding (`priority_cols`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_into_warm(
         &mut self,
         eval_x: &[f64],
         eval_y: &[f64],
         ref_x: &[f64],
         ref_y: &[f64],
+        ref_x_changed: bool,
+        ref_y_changed: bool,
+        warm_bases: Option<&[usize]>,
+        priority_cols: Option<&[usize]>,
         out_scores: &mut [f64],
     ) -> Result<()> {
         let n = self.n;
@@ -1114,73 +1294,98 @@ impl BootstrapDeaWorkspace {
         let s = self.s;
         let p = self.p;
         let q = self.q;
+        let need_x = !self.initialized || ref_x_changed;
+        let need_y = !self.initialized || ref_y_changed;
 
-        // 1. Compute reference scaling factors in-place.
-        self.in_max.fill(0.0);
-        self.out_max.fill(0.0);
-        for j in 0..n {
-            let xr = &ref_x[j * m..(j + 1) * m];
-            for r in 0..m {
-                if xr[r] > self.in_max[r] {
-                    self.in_max[r] = xr[r];
+        // 1. Compute reference scaling factors and update only modified reference side.
+        if need_x {
+            self.in_max.fill(0.0);
+            for j in 0..n {
+                let xr = &ref_x[j * m..(j + 1) * m];
+                for r in 0..m {
+                    if xr[r] > self.in_max[r] {
+                        self.in_max[r] = xr[r];
+                    }
                 }
             }
-            let yr = &ref_y[j * s..(j + 1) * s];
-            for k in 0..s {
-                if yr[k] > self.out_max[k] {
-                    self.out_max[k] = yr[k];
+            for r in 0..m {
+                self.in_inv[r] = if self.in_max[r] > 0.0 {
+                    1.0 / self.in_max[r]
+                } else {
+                    1.0
+                };
+            }
+            for j in 0..n {
+                let col_off = j * p;
+                let xr = &ref_x[j * m..(j + 1) * m];
+                let mut x_sq = 0.0_f64;
+                for r in 0..m {
+                    let v = xr[r] * self.in_inv[r];
+                    self.a_cols[col_off + r] = v;
+                    self.a_rows[r * q + j] = v;
+                    x_sq += v * v;
+                }
+                self.x_col_sq[j] = x_sq;
+            }
+        }
+        if need_y {
+            self.out_max.fill(0.0);
+            for j in 0..n {
+                let yr = &ref_y[j * s..(j + 1) * s];
+                for k in 0..s {
+                    if yr[k] > self.out_max[k] {
+                        self.out_max[k] = yr[k];
+                    }
                 }
             }
-        }
-        for r in 0..m {
-            self.in_inv[r] = if self.in_max[r] > 0.0 {
-                1.0 / self.in_max[r]
-            } else {
-                1.0
-            };
-        }
-        for k in 0..s {
-            self.out_inv[k] = if self.out_max[k] > 0.0 {
-                1.0 / self.out_max[k]
-            } else {
-                1.0
-            };
-        }
-
-        // 2. Populate reference columns 0..n in both column-major and row-major layouts.
-        for j in 0..n {
-            let col_off = j * p;
-            let xr = &ref_x[j * m..(j + 1) * m];
-            for r in 0..m {
-                let v = xr[r] * self.in_inv[r];
-                self.a_cols[col_off + r] = v;
-                self.a_rows[r * q + j] = v;
-            }
-            let yr = &ref_y[j * s..(j + 1) * s];
             for k in 0..s {
-                let v = yr[k] * self.out_inv[k];
-                self.a_cols[col_off + m + k] = v;
-                self.a_rows[(m + k) * q + j] = v;
+                self.out_inv[k] = if self.out_max[k] > 0.0 {
+                    1.0 / self.out_max[k]
+                } else {
+                    1.0
+                };
+            }
+            for j in 0..n {
+                let col_off = j * p;
+                let yr = &ref_y[j * s..(j + 1) * s];
+                let mut y_sq = 0.0_f64;
+                for k in 0..s {
+                    let v = yr[k] * self.out_inv[k];
+                    self.a_cols[col_off + m + k] = v;
+                    self.a_rows[(m + k) * q + j] = v;
+                    y_sq += v * v;
+                }
+                self.y_col_sq[j] = y_sq;
             }
         }
+        self.initialized = true;
 
-        // 3. Seed active candidate list deterministically for this replication.
-        self.ws.reset_active_cols(q, &self.seed_active);
+        // 2. Refresh column norms incrementally (reusing cached unchanged side) & seed active cache.
+        let rts_sq = if self.rts != ReturnsToScale::Crs {
+            1.0_f64
+        } else {
+            0.0_f64
+        };
+        for j in 0..n {
+            let sq = self.x_col_sq[j] + self.y_col_sq[j] + rts_sq;
+            self.inv_norm_buf[j] = if sq > 1e-24 { 1.0 / sq.sqrt() } else { 1.0 };
+        }
+        self.ws.set_col_norms_from_slice(q, &self.inv_norm_buf);
+        let seed_slice = priority_cols.unwrap_or(&self.seed_active);
+        self.ws
+            .reset_active_cols(q, &self.a_cols, &self.c, seed_slice);
 
         let col_radial = n;
-        let col_off = col_radial * p;
         let slack_in_start = n + 1;
         let slack_out_start = slack_in_start + m;
 
-        // 4. Solve all N DMUs with zero heap allocations.
+        // 3. Solve all N DMUs with zero heap allocations.
         for (i, out_slot) in out_scores.iter_mut().enumerate().take(n) {
             let x_eval = &eval_x[i * m..(i + 1) * m];
             let y_eval = &eval_y[i * s..(i + 1) * s];
 
-            for r in 0..p {
-                self.a_cols[col_off + r] = 0.0;
-                self.b_local[r] = 0.0;
-            }
+            self.radial_col.fill(0.0);
+            self.b_local.fill(0.0);
 
             let mut r0 = 0usize;
             let mut best_x = -1.0_f64;
@@ -1191,7 +1396,7 @@ impl BootstrapDeaWorkspace {
                     r0 = r;
                 }
                 match self.orientation {
-                    Orientation::Input => self.a_cols[col_off + r] = -v,
+                    Orientation::Input => self.radial_col[r] = -v,
                     Orientation::Output => self.b_local[r] = v,
                 }
             }
@@ -1205,14 +1410,42 @@ impl BootstrapDeaWorkspace {
                 }
                 match self.orientation {
                     Orientation::Input => self.b_local[m + k] = v,
-                    Orientation::Output => self.a_cols[col_off + m + k] = -v,
+                    Orientation::Output => self.radial_col[m + k] = -v,
                 }
             }
             if self.rts != ReturnsToScale::Crs {
                 self.b_local[m + s] = 1.0;
             }
-            for r in 0..p {
-                self.a_rows[r * q + col_radial] = self.a_cols[col_off + r];
+
+            // Try original-DEA optimal basis first (often 0-degeneracy, 1-3 pivots).
+            if let Some(wb_all) = warm_bases {
+                let wb = &wb_all[i * p..(i + 1) * p];
+                if wb.iter().all(|&c_idx| c_idx < q) {
+                    let warm = self.ws.solve_warm_basis_fast(
+                        q,
+                        &self.a_cols,
+                        Some(&self.a_rows),
+                        Some((col_radial, &self.radial_col)),
+                        &self.b_local,
+                        &self.c,
+                        wb,
+                        self.solver.config(),
+                        true,
+                        true,
+                        None,
+                    )?;
+                    if warm.status == LpStatus::Optimal {
+                        let score = match self.orientation {
+                            Orientation::Input => warm.objective_value,
+                            Orientation::Output => -warm.objective_value,
+                        };
+                        if score.is_finite() && score > 0.0 {
+                            self.ws.promote_basis_to_active(n, &self.a_cols, &self.c);
+                            *out_slot = score;
+                            continue;
+                        }
+                    }
+                }
             }
 
             let mut pos = 0usize;
@@ -1262,15 +1495,27 @@ impl BootstrapDeaWorkspace {
                 }
             }
 
+            let analytic = DeaAnalyticBasis {
+                is_input: self.orientation == Orientation::Input,
+                has_rts_row: self.rts != ReturnsToScale::Crs,
+                m,
+                s,
+                r0,
+                k0,
+                ref_col_idx: i,
+            };
             let fast = self.ws.solve_warm_basis_fast(
                 q,
                 &self.a_cols,
                 Some(&self.a_rows),
+                Some((col_radial, &self.radial_col)),
                 &self.b_local,
                 &self.c,
                 &self.init_basis,
                 self.solver.config(),
                 true,
+                true,
+                Some(analytic),
             )?;
 
             if fast.status == LpStatus::Optimal {
@@ -1279,6 +1524,7 @@ impl BootstrapDeaWorkspace {
                     Orientation::Output => -fast.objective_value,
                 };
                 if score.is_finite() && score > 0.0 {
+                    self.ws.promote_basis_to_active(n, &self.a_cols, &self.c);
                     *out_slot = score;
                     continue;
                 }
@@ -1416,6 +1662,29 @@ pub(crate) fn solve_stage1_scores_with_self_basis(
     simplex_config: &SimplexConfig,
     num_threads: usize,
 ) -> Result<Vec<Option<f64>>> {
+    let (scores, _, _) = solve_stage1_scores_and_bases_with_self_basis(
+        evaluated,
+        reference,
+        orientation,
+        rts,
+        simplex_config,
+        num_threads,
+        false,
+    )?;
+    Ok(scores)
+}
+
+/// Variant returning optimal bases (flat `n * p`, stride `p`) when `capture_bases` is `true`,
+/// enabling zero-degeneracy warm-starts across Simar-Wilson bootstrap replications.
+pub(crate) fn solve_stage1_scores_and_bases_with_self_basis(
+    evaluated: &DeaDataset,
+    reference: &DeaDataset,
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    simplex_config: &SimplexConfig,
+    num_threads: usize,
+    capture_bases: bool,
+) -> Result<(Vec<Option<f64>>, Vec<usize>, usize)> {
     let n = evaluated.n_dmus();
     if reference.n_dmus() != n
         || reference.n_inputs() != evaluated.n_inputs()
@@ -1429,62 +1698,147 @@ pub(crate) fn solve_stage1_scores_with_self_basis(
     }
 
     let template = ScaledStage1Template::from_reference(reference, orientation, rts);
+    let p = template.p;
     let threads = resolve_num_threads(num_threads).min(n).max(1);
     let solver = SimplexSolver::with_config(simplex_config.clone())?;
     let mut out = vec![None; n];
+    let mut bases = if capture_bases {
+        vec![usize::MAX; n * p]
+    } else {
+        Vec::new()
+    };
+    let mut slack_seed: Vec<usize> = Vec::with_capacity(ACTIVE_CAP);
+    if template.n_ref > 32 {
+        let n_slacks = template.q - (template.n_ref + 1);
+        let k_front = ACTIVE_CAP.saturating_sub(n_slacks).min(template.n_ref);
+        for t in 0..k_front {
+            slack_seed.push((t * template.n_ref) / k_front);
+        }
+    }
+    slack_seed.extend((template.n_ref + 1)..template.q);
 
     if threads <= 1 || n < 8 {
-        let mut a_local = template.clone_matrix();
-        let mut a_rows_local = template.clone_rows_matrix();
-        let mut b_local = vec![0.0_f64; template.p];
-        let mut init_basis = vec![0usize; template.p];
-        let mut ws = StandardSimplexWorkspace::new(template.p, template.q);
+        let mut radial_col = vec![0.0_f64; p];
+        let mut b_local = vec![0.0_f64; p];
+        let mut init_basis = vec![0usize; p];
+        let mut ws = StandardSimplexWorkspace::new(p, template.q);
+        ws.set_dea_pricing_structure(
+            template.n_ref,
+            (rts != ReturnsToScale::Crs).then_some(template.m + template.s),
+        );
+        ws.update_col_norms(template.q, &template.a_base);
+        ws.reset_active_cols(template.q, &template.a_base, &template.c, &slack_seed);
         for (i, slot) in out.iter_mut().enumerate().take(n) {
+            let b_out = if capture_bases {
+                Some(&mut bases[i * p..(i + 1) * p])
+            } else {
+                None
+            };
             *slot = solve_single_bootstrap_dmu(
                 i,
                 evaluated,
                 reference,
                 &template,
-                &mut a_local,
-                &mut a_rows_local,
+                &mut radial_col,
                 &mut b_local,
                 &mut init_basis,
                 &mut ws,
                 &solver,
+                b_out,
             )?;
         }
-        return Ok(out);
+        return Ok((out, bases, p));
     }
 
     let chunk_size = n.div_ceil(threads);
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(threads);
-        for (tid, out_chunk) in out.chunks_mut(chunk_size).enumerate() {
-            let start = tid * chunk_size;
-            let template_ref = &template;
-            let solver_ref = &solver;
-            handles.push(scope.spawn(move || -> Result<()> {
-                let mut a_local = template_ref.clone_matrix();
-                let mut a_rows_local = template_ref.clone_rows_matrix();
-                let mut b_local = vec![0.0_f64; template_ref.p];
-                let mut init_basis = vec![0usize; template_ref.p];
-                let mut ws = StandardSimplexWorkspace::new(template_ref.p, template_ref.q);
-                for (offset, slot) in out_chunk.iter_mut().enumerate() {
-                    *slot = solve_single_bootstrap_dmu(
-                        start + offset,
-                        evaluated,
-                        reference,
-                        template_ref,
-                        &mut a_local,
-                        &mut a_rows_local,
-                        &mut b_local,
-                        &mut init_basis,
-                        &mut ws,
-                        solver_ref,
-                    )?;
-                }
-                Ok(())
-            }));
+        if capture_bases {
+            for (tid, (out_chunk, base_chunk)) in out
+                .chunks_mut(chunk_size)
+                .zip(bases.chunks_mut(chunk_size * p))
+                .enumerate()
+            {
+                let start = tid * chunk_size;
+                let template_ref = &template;
+                let solver_ref = &solver;
+                let slack_seed_ref = &slack_seed;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let mut radial_col = vec![0.0_f64; p];
+                    let mut b_local = vec![0.0_f64; p];
+                    let mut init_basis = vec![0usize; p];
+                    let mut ws = StandardSimplexWorkspace::new(p, template_ref.q);
+                    ws.set_dea_pricing_structure(
+                        template_ref.n_ref,
+                        (rts != ReturnsToScale::Crs).then_some(template_ref.m + template_ref.s),
+                    );
+                    ws.update_col_norms(template_ref.q, &template_ref.a_base);
+                    ws.reset_active_cols(
+                        template_ref.q,
+                        &template_ref.a_base,
+                        &template_ref.c,
+                        slack_seed_ref,
+                    );
+                    for (offset, (slot, b_slot)) in out_chunk
+                        .iter_mut()
+                        .zip(base_chunk.chunks_exact_mut(p))
+                        .enumerate()
+                    {
+                        *slot = solve_single_bootstrap_dmu(
+                            start + offset,
+                            evaluated,
+                            reference,
+                            template_ref,
+                            &mut radial_col,
+                            &mut b_local,
+                            &mut init_basis,
+                            &mut ws,
+                            solver_ref,
+                            Some(b_slot),
+                        )?;
+                    }
+                    Ok(())
+                }));
+            }
+        } else {
+            for (tid, out_chunk) in out.chunks_mut(chunk_size).enumerate() {
+                let start = tid * chunk_size;
+                let template_ref = &template;
+                let solver_ref = &solver;
+                let slack_seed_ref = &slack_seed;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let mut radial_col = vec![0.0_f64; p];
+                    let mut b_local = vec![0.0_f64; p];
+                    let mut init_basis = vec![0usize; p];
+                    let mut ws = StandardSimplexWorkspace::new(p, template_ref.q);
+                    ws.set_dea_pricing_structure(
+                        template_ref.n_ref,
+                        (rts != ReturnsToScale::Crs).then_some(template_ref.m + template_ref.s),
+                    );
+                    ws.update_col_norms(template_ref.q, &template_ref.a_base);
+                    ws.reset_active_cols(
+                        template_ref.q,
+                        &template_ref.a_base,
+                        &template_ref.c,
+                        slack_seed_ref,
+                    );
+                    for (offset, slot) in out_chunk.iter_mut().enumerate() {
+                        *slot = solve_single_bootstrap_dmu(
+                            start + offset,
+                            evaluated,
+                            reference,
+                            template_ref,
+                            &mut radial_col,
+                            &mut b_local,
+                            &mut init_basis,
+                            &mut ws,
+                            solver_ref,
+                            None,
+                        )?;
+                    }
+                    Ok(())
+                }));
+            }
         }
         for h in handles {
             match h.join() {
@@ -1499,7 +1853,7 @@ pub(crate) fn solve_stage1_scores_with_self_basis(
         Ok(())
     })?;
 
-    Ok(out)
+    Ok((out, bases, p))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1508,27 +1862,32 @@ fn solve_single_bootstrap_dmu(
     evaluated: &DeaDataset,
     reference: &DeaDataset,
     template: &ScaledStage1Template,
-    a_local: &mut [f64],
-    a_rows_local: &mut [f64],
+    radial_col: &mut [f64],
     b_local: &mut [f64],
     init_basis: &mut [usize],
     ws: &mut StandardSimplexWorkspace,
     solver: &SimplexSolver,
+    basis_out: Option<&mut [usize]>,
 ) -> Result<Option<f64>> {
     let x_eval = evaluated.dmu_inputs(i)?;
     let y_eval = evaluated.dmu_outputs(i)?;
-    template.fill_dmu_column_and_rhs(a_local, Some(a_rows_local), b_local, x_eval, y_eval);
-    template.build_self_init_basis(i, x_eval, y_eval, init_basis);
+    template.fill_radial_col_and_rhs(radial_col, b_local, x_eval, y_eval);
+    let analytic = template.build_self_init_basis(i, x_eval, y_eval, init_basis);
 
+    // Every thread shares the exact same immutable deterministic active seed, so
+    // `solve_stage1` is both fast (~3x vs full scan) and bit-identical across 1 vs N threads.
     let fast = ws.solve_warm_basis_fast(
         template.q,
-        a_local,
-        Some(a_rows_local),
+        &template.a_base,
+        Some(&template.a_rows_base),
+        Some((template.n_ref, radial_col)),
         b_local,
         &template.c,
         init_basis,
         solver.config(),
-        false,
+        true,
+        true,
+        Some(analytic),
     )?;
     let is_self_eval = std::ptr::eq(evaluated, reference);
     if fast.status == LpStatus::Optimal {
@@ -1537,6 +1896,9 @@ fn solve_single_bootstrap_dmu(
             Orientation::Output => -fast.objective_value,
         };
         if score.is_finite() && score > 0.0 {
+            if let Some(dst) = basis_out {
+                dst.copy_from_slice(ws.basis());
+            }
             if is_self_eval {
                 score = clamp_self_score(score, template.orientation, solver.config().verify_tol);
             }
@@ -1588,95 +1950,116 @@ pub fn solve_dea(dataset: &DeaDataset, config: &DeaConfig) -> Result<DeaResult> 
         None
     };
     let threads = resolve_num_threads(config.num_threads).min(n).max(1);
+    let mut slack_seed_s1: Vec<usize> = Vec::with_capacity(ACTIVE_CAP);
+    if template.n_ref > 32 {
+        let n_slacks = template.q - (template.n_ref + 1);
+        let k_front = ACTIVE_CAP.saturating_sub(n_slacks).min(template.n_ref);
+        for t in 0..k_front {
+            slack_seed_s1.push((t * template.n_ref) / k_front);
+        }
+    }
+    slack_seed_s1.extend((template.n_ref + 1)..template.q);
+    let slack_seed_s2: Vec<usize> = stage2_tpl
+        .as_ref()
+        .map(|t| (n..t.q_struct).collect())
+        .unwrap_or_default();
 
-    #[allow(clippy::too_many_arguments)]
-    let solve_one_dmu = |i: usize,
-                         a_local: &mut [f64],
-                         a_rows_local: &mut [f64],
-                         b_local: &mut [f64],
-                         init_basis: &mut [usize],
-                         ws: &mut StandardSimplexWorkspace,
-                         ws2: &mut Option<StandardSimplexWorkspace>,
-                         b2_local: &mut [f64]|
-     -> Result<DeaDmuResult> {
+    struct DeaWorkerScratch {
+        radial_col: Vec<f64>,
+        b_local: Vec<f64>,
+        init_basis: Vec<usize>,
+        ws: StandardSimplexWorkspace,
+        ws2: Option<StandardSimplexWorkspace>,
+        b2_local: Vec<f64>,
+        s2_init_basis: Vec<usize>,
+    }
+
+    impl DeaWorkerScratch {
+        fn new(
+            template: &ScaledStage1Template,
+            stage2_tpl: Option<&ScaledStage2Template>,
+            slack_seed_s1: &[usize],
+            slack_seed_s2: &[usize],
+        ) -> Self {
+            let mut ws = StandardSimplexWorkspace::new(template.p, template.q);
+            ws.set_dea_pricing_structure(
+                template.n_ref,
+                (template.rts != ReturnsToScale::Crs).then_some(template.m + template.s),
+            );
+            ws.update_col_norms(template.q, &template.a_base);
+            ws.reset_active_cols(template.q, &template.a_base, &template.c, slack_seed_s1);
+            let ws2 = stage2_tpl.map(|t| {
+                let mut w = StandardSimplexWorkspace::new(t.p, t.q_total);
+                w.set_dea_pricing_structure(
+                    template.n_ref,
+                    (t.rts != ReturnsToScale::Crs).then_some(t.m + t.s),
+                );
+                w.reset_active_cols(t.q_struct, &t.a_base, &t.c, slack_seed_s2);
+                w
+            });
+            Self {
+                radial_col: vec![0.0_f64; template.p],
+                b_local: vec![0.0_f64; template.p],
+                init_basis: vec![0usize; template.p],
+                ws,
+                ws2,
+                b2_local: vec![0.0_f64; template.p],
+                s2_init_basis: vec![0usize; template.p],
+            }
+        }
+    }
+
+    let solve_one_dmu = |i: usize, sc: &mut DeaWorkerScratch| -> Result<DeaDmuResult> {
         let x_eval = dataset.dmu_inputs(i)?;
         let y_eval = dataset.dmu_outputs(i)?;
-        template.fill_dmu_column_and_rhs(a_local, Some(a_rows_local), b_local, x_eval, y_eval);
-        template.build_self_init_basis(i, x_eval, y_eval, init_basis);
+        template.fill_radial_col_and_rhs(&mut sc.radial_col, &mut sc.b_local, x_eval, y_eval);
+        let analytic = template.build_self_init_basis(i, x_eval, y_eval, &mut sc.init_basis);
 
-        let fast = ws.solve_warm_basis_fast(
+        let fast = sc.ws.solve_warm_basis_fast(
             template.q,
-            a_local,
-            Some(a_rows_local),
-            b_local,
+            &template.a_base,
+            Some(&template.a_rows_base),
+            Some((template.n_ref, &sc.radial_col)),
+            &sc.b_local,
             &template.c,
-            init_basis,
+            &sc.init_basis,
             solver.config(),
-            false,
+            true,
+            true,
+            Some(analytic),
         )?;
 
-        let stage1 = if fast.status == LpStatus::Optimal {
-            let score = match config.orientation {
-                Orientation::Input => fast.objective_value,
-                Orientation::Output => -fast.objective_value,
-            };
-            let mut lambdas = vec![0.0_f64; n];
-            let mut in_slacks = vec![0.0_f64; m];
-            let mut out_slacks = vec![0.0_f64; s];
-            let slack_in_start = n + 1;
-            let slack_out_start = slack_in_start + m;
-            let basis = ws.basis();
-            let x_b = ws.x_b();
-            let pi = ws.pi();
-            for (k, &var) in basis.iter().enumerate() {
-                let val = x_b[k].max(0.0);
-                if var < n {
-                    lambdas[var] = val;
-                } else if var >= slack_in_start && var < slack_out_start {
-                    let r = var - slack_in_start;
-                    in_slacks[r] = val / template.in_inv[r];
-                } else if var >= slack_out_start && var < slack_out_start + s {
-                    let out_k = var - slack_out_start;
-                    out_slacks[out_k] = val / template.out_inv[out_k];
+        let mut fast_s1_ok = false;
+        let (raw_score, input_multipliers, output_multipliers, rts_intercept, fallback_s1) =
+            if fast.status == LpStatus::Optimal {
+                fast_s1_ok = true;
+                let score = match config.orientation {
+                    Orientation::Input => fast.objective_value,
+                    Orientation::Output => -fast.objective_value,
+                };
+                let pi = sc.ws.pi();
+                let mut input_multipliers = vec![0.0_f64; m];
+                for r in 0..m {
+                    input_multipliers[r] = (-pi[r] * template.in_inv[r]).max(0.0);
                 }
-            }
-            let mut input_multipliers = vec![0.0_f64; m];
-            for r in 0..m {
-                input_multipliers[r] = (-pi[r] * template.in_inv[r]).max(0.0);
-            }
-            let mut output_multipliers = vec![0.0_f64; s];
-            for k in 0..s {
-                output_multipliers[k] = (pi[m + k] * template.out_inv[k]).max(0.0);
-            }
-            let rts_intercept = if config.rts == ReturnsToScale::Crs {
-                0.0
+                let mut output_multipliers = vec![0.0_f64; s];
+                for k in 0..s {
+                    output_multipliers[k] = (pi[m + k] * template.out_inv[k]).max(0.0);
+                }
+                let rts_intercept = if config.rts == ReturnsToScale::Crs {
+                    0.0
+                } else {
+                    -pi[m + s]
+                };
+                (
+                    score,
+                    input_multipliers,
+                    output_multipliers,
+                    rts_intercept,
+                    None,
+                )
             } else {
-                -pi[m + s]
-            };
-
-            Stage1Solved {
-                score,
-                lambdas,
-                input_slacks: in_slacks,
-                output_slacks: out_slacks,
-                input_multipliers,
-                output_multipliers,
-                rts_intercept,
-            }
-        } else {
-            let lp = build_stage1_lp_problem(
-                dataset,
-                x_eval,
-                y_eval,
-                config.orientation,
-                config.rts,
-                &template.in_inv,
-                &template.out_inv,
-            )?;
-            let sol = solver.solve(&lp)?;
-            match sol.status {
-                LpStatus::Optimal => extract_stage1_from_full_solution(
-                    &sol,
+                let lp = build_stage1_lp_problem(
                     dataset,
                     x_eval,
                     y_eval,
@@ -1684,56 +2067,132 @@ pub fn solve_dea(dataset: &DeaDataset, config: &DeaConfig) -> Result<DeaResult> 
                     config.rts,
                     &template.in_inv,
                     &template.out_inv,
-                ),
-                LpStatus::Infeasible => {
-                    return Err(BankdeaError::LpInfeasible {
-                        context: format!("Stage 1 DEA DMU {i}"),
-                    });
-                }
-                LpStatus::Unbounded => {
-                    return Err(BankdeaError::LpUnbounded {
-                        context: format!("Stage 1 DEA DMU {i}"),
-                    });
-                }
-                LpStatus::MaxIterations => {
-                    return Err(BankdeaError::LpMaxIterations {
-                        iterations: sol.iterations,
-                        context: format!("Stage 1 DEA DMU {i}"),
-                    });
-                }
-                LpStatus::NumericalFailure => {
-                    return Err(BankdeaError::NumericalFailure(format!(
-                        "Stage 1 DEA numerical failure at DMU {i}"
-                    )));
-                }
-            }
-        };
-
-        let score = clamp_self_score(stage1.score, config.orientation, solver.config().verify_tol);
-        let (final_lambdas, input_slacks, output_slacks) =
-            if let (Some(tpl2), Some(ref mut w2)) = (stage2_tpl.as_ref(), ws2.as_mut()) {
-                tpl2.fill_rhs(b2_local, x_eval, y_eval, score);
-                let out2 = w2.solve_two_phase_flat(
-                    tpl2.q_struct,
-                    tpl2.q_total,
-                    &tpl2.a_base,
-                    Some(&tpl2.a_rows_struct),
-                    b2_local,
-                    &tpl2.c,
-                    &tpl2.init_basis,
-                    solver.config(),
                 )?;
-                if out2.status == LpStatus::Optimal {
-                    let mut lambdas = vec![0.0_f64; n];
+                let sol = solver.solve(&lp)?;
+                let s1 = match sol.status {
+                    LpStatus::Optimal => extract_stage1_from_full_solution(
+                        &sol,
+                        dataset,
+                        x_eval,
+                        y_eval,
+                        config.orientation,
+                        config.rts,
+                        &template.in_inv,
+                        &template.out_inv,
+                    ),
+                    LpStatus::Infeasible => {
+                        return Err(BankdeaError::LpInfeasible {
+                            context: format!("Stage 1 DEA DMU {i}"),
+                        });
+                    }
+                    LpStatus::Unbounded => {
+                        return Err(BankdeaError::LpUnbounded {
+                            context: format!("Stage 1 DEA DMU {i}"),
+                        });
+                    }
+                    LpStatus::MaxIterations => {
+                        return Err(BankdeaError::LpMaxIterations {
+                            iterations: sol.iterations,
+                            context: format!("Stage 1 DEA DMU {i}"),
+                        });
+                    }
+                    LpStatus::NumericalFailure => {
+                        return Err(BankdeaError::NumericalFailure(format!(
+                            "Stage 1 DEA numerical failure at DMU {i}"
+                        )));
+                    }
+                };
+                (
+                    s1.score,
+                    s1.input_multipliers.clone(),
+                    s1.output_multipliers.clone(),
+                    s1.rts_intercept,
+                    Some(s1),
+                )
+            };
+
+        let score = clamp_self_score(raw_score, config.orientation, solver.config().verify_tol);
+
+        let (input_slacks, output_slacks, input_targets, output_targets, peers) =
+            if let (Some(tpl2), Some(ref mut w2)) = (stage2_tpl.as_ref(), sc.ws2.as_mut()) {
+                tpl2.fill_rhs(&mut sc.b2_local, x_eval, y_eval, score);
+
+                // Attempt zero-Phase-I warm-start of Stage 2 from Stage 1's optimal basis.
+                let mut s2_done = false;
+                if fast_s1_ok {
+                    let b1 = sc.ws.basis();
+                    let mut rad_slot: Option<usize> = None;
+                    for (k, &var) in b1.iter().enumerate() {
+                        if var == n {
+                            rad_slot = Some(k);
+                        } else {
+                            sc.s2_init_basis[k] = if var < n { var } else { var - 1 };
+                        }
+                    }
+                    if let Some(rs) = rad_slot {
+                        // Pick a non-basic slack/surplus column for the radial slot.
+                        let mut cand_slack: Option<usize> = None;
+                        for slack_col in n..(n + m + s) {
+                            let used = sc
+                                .s2_init_basis
+                                .iter()
+                                .enumerate()
+                                .any(|(k, &v)| k != rs && v == slack_col);
+                            if !used {
+                                cand_slack = Some(slack_col);
+                                break;
+                            }
+                        }
+                        if let Some(sc_col) = cand_slack {
+                            sc.s2_init_basis[rs] = sc_col;
+                            let out2_warm = w2.solve_warm_basis_fast(
+                                tpl2.q_struct,
+                                &tpl2.a_base[..tpl2.p * tpl2.q_struct],
+                                Some(&tpl2.a_rows_struct),
+                                None,
+                                &sc.b2_local,
+                                &tpl2.c,
+                                &sc.s2_init_basis,
+                                solver.config(),
+                                true,
+                                false,
+                                None,
+                            )?;
+                            if out2_warm.status == LpStatus::Optimal {
+                                w2.promote_basis_to_active(n, &tpl2.a_base, &tpl2.c);
+                                s2_done = true;
+                            }
+                        }
+                    }
+                }
+
+                if !s2_done {
+                    let out2 = w2.solve_two_phase_flat(
+                        tpl2.q_struct,
+                        tpl2.q_total,
+                        &tpl2.a_base,
+                        Some(&tpl2.a_rows_struct),
+                        None,
+                        &sc.b2_local,
+                        &tpl2.c,
+                        &tpl2.init_basis,
+                        solver.config(),
+                        true,
+                    )?;
+                    if out2.status == LpStatus::Optimal {
+                        w2.promote_basis_to_active(n, &tpl2.a_base, &tpl2.c);
+                        s2_done = true;
+                    }
+                }
+
+                if s2_done {
                     let mut s_in = vec![0.0_f64; m];
                     let mut s_out = vec![0.0_f64; s];
                     let b2 = w2.basis();
                     let xb2 = w2.x_b();
                     for (k, &var) in b2.iter().enumerate() {
                         let val = xb2[k].max(0.0);
-                        if var < n {
-                            lambdas[var] = val;
-                        } else if var >= n && var < n + m {
+                        if var >= n && var < n + m {
                             let r = var - n;
                             s_in[r] = val / tpl2.in_inv[r];
                         } else if var >= n + m && var < n + m + s {
@@ -1741,16 +2200,52 @@ pub fn solve_dea(dataset: &DeaDataset, config: &DeaConfig) -> Result<DeaResult> 
                             s_out[ok] = val / tpl2.out_inv[ok];
                         }
                     }
-                    (lambdas, s_in, s_out)
+                    let (in_tgt, out_tgt, peers) =
+                        compute_targets_and_peers_from_basis(dataset, b2, xb2, config.peer_tol);
+                    (s_in, s_out, in_tgt, out_tgt, peers)
                 } else {
-                    solve_stage2_slacks(dataset, i, score, config.orientation, config.rts, &solver)?
+                    let (lambdas, s_in, s_out) = solve_stage2_slacks(
+                        dataset,
+                        i,
+                        score,
+                        config.orientation,
+                        config.rts,
+                        &solver,
+                    )?;
+                    let (in_tgt, out_tgt, peers) =
+                        compute_targets_and_peers(dataset, &lambdas, config.peer_tol);
+                    (s_in, s_out, in_tgt, out_tgt, peers)
                 }
+            } else if fast_s1_ok {
+                let mut s_in = vec![0.0_f64; m];
+                let mut s_out = vec![0.0_f64; s];
+                let slack_in_start = n + 1;
+                let slack_out_start = slack_in_start + m;
+                let b1 = sc.ws.basis();
+                let xb1 = sc.ws.x_b();
+                for (k, &var) in b1.iter().enumerate() {
+                    let val = xb1[k].max(0.0);
+                    if var >= slack_in_start && var < slack_out_start {
+                        let r = var - slack_in_start;
+                        s_in[r] = val / template.in_inv[r];
+                    } else if var >= slack_out_start && var < slack_out_start + s {
+                        let ok = var - slack_out_start;
+                        s_out[ok] = val / template.out_inv[ok];
+                    }
+                }
+                let (in_tgt, out_tgt, peers) =
+                    compute_targets_and_peers_from_basis(dataset, b1, xb1, config.peer_tol);
+                (s_in, s_out, in_tgt, out_tgt, peers)
+            } else if let Some(s1) = fallback_s1 {
+                let (in_tgt, out_tgt, peers) =
+                    compute_targets_and_peers(dataset, &s1.lambdas, config.peer_tol);
+                (s1.input_slacks, s1.output_slacks, in_tgt, out_tgt, peers)
             } else {
-                (stage1.lambdas, stage1.input_slacks, stage1.output_slacks)
+                return Err(BankdeaError::NumericalFailure(format!(
+                    "Stage 1 DEA missing solution at DMU {i}"
+                )));
             };
 
-        let (input_targets, output_targets, peers) =
-            compute_targets_and_peers(dataset, &final_lambdas, config.peer_tol);
         let total_slack = kahan_sum(&input_slacks) + kahan_sum(&output_slacks);
         let mut scaled_slack = 0.0_f64;
         for r in 0..m {
@@ -1781,36 +2276,24 @@ pub fn solve_dea(dataset: &DeaDataset, config: &DeaConfig) -> Result<DeaResult> 
             input_targets,
             output_targets,
             peers,
-            input_multipliers: stage1.input_multipliers,
-            output_multipliers: stage1.output_multipliers,
-            rts_intercept: stage1.rts_intercept,
+            input_multipliers,
+            output_multipliers,
+            rts_intercept,
             scale_efficiency: None,
             rts_classification: None,
         })
     };
 
     let mut dmus: Vec<DeaDmuResult> = if threads <= 1 || n < 4 {
-        let mut a_local = template.clone_matrix();
-        let mut a_rows_local = template.clone_rows_matrix();
-        let mut b_local = vec![0.0_f64; template.p];
-        let mut init_basis = vec![0usize; template.p];
-        let mut ws = StandardSimplexWorkspace::new(template.p, template.q);
-        let mut ws2 = stage2_tpl
-            .as_ref()
-            .map(|t| StandardSimplexWorkspace::new(t.p, t.q_total));
-        let mut b2_local = vec![0.0_f64; template.p];
+        let mut sc = DeaWorkerScratch::new(
+            &template,
+            stage2_tpl.as_ref(),
+            &slack_seed_s1,
+            &slack_seed_s2,
+        );
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            out.push(solve_one_dmu(
-                i,
-                &mut a_local,
-                &mut a_rows_local,
-                &mut b_local,
-                &mut init_basis,
-                &mut ws,
-                &mut ws2,
-                &mut b2_local,
-            )?);
+            out.push(solve_one_dmu(i, &mut sc)?);
         }
         out
     } else {
@@ -1827,28 +2310,18 @@ pub fn solve_dea(dataset: &DeaDataset, config: &DeaConfig) -> Result<DeaResult> 
                 let solve_ref = &solve_one_dmu;
                 let template_ref = &template;
                 let stage2_ref = &stage2_tpl;
+                let s1_seed_ref = &slack_seed_s1;
+                let s2_seed_ref = &slack_seed_s2;
                 handles.push(scope.spawn(move || -> Result<()> {
-                    let mut a_local = template_ref.clone_matrix();
-                    let mut a_rows_local = template_ref.clone_rows_matrix();
-                    let mut b_local = vec![0.0_f64; template_ref.p];
-                    let mut init_basis = vec![0usize; template_ref.p];
-                    let mut ws = StandardSimplexWorkspace::new(template_ref.p, template_ref.q);
-                    let mut ws2 = stage2_ref
-                        .as_ref()
-                        .map(|t| StandardSimplexWorkspace::new(t.p, t.q_total));
-                    let mut b2_local = vec![0.0_f64; template_ref.p];
+                    let mut sc = DeaWorkerScratch::new(
+                        template_ref,
+                        stage2_ref.as_ref(),
+                        s1_seed_ref,
+                        s2_seed_ref,
+                    );
                     bucket.reserve(end - start);
                     for i in start..end {
-                        bucket.push(solve_ref(
-                            i,
-                            &mut a_local,
-                            &mut a_rows_local,
-                            &mut b_local,
-                            &mut init_basis,
-                            &mut ws,
-                            &mut ws2,
-                            &mut b2_local,
-                        )?);
+                        bucket.push(solve_ref(i, &mut sc)?);
                     }
                     Ok(())
                 }));
@@ -1968,26 +2441,63 @@ pub fn solve_dea_against_reference(
 
     let threads = resolve_num_threads(config.num_threads).min(n_eval).max(1);
     let mut out = vec![None; n_eval];
+    let slack_seed: Vec<usize> = ((template.n_ref + 1)..q_struct).collect();
 
     let eval_one = |i: usize,
-                    a_local: &mut [f64],
-                    a_rows_local: &mut [f64],
+                    radial_col: &mut [f64],
                     b_local: &mut [f64],
+                    warm_basis: &mut [usize],
                     ws: &mut StandardSimplexWorkspace|
      -> Result<Option<f64>> {
         let x_eval = evaluated.dmu_inputs(i)?;
         let y_eval = evaluated.dmu_outputs(i)?;
-        template.fill_dmu_column_and_rhs(a_local, Some(a_rows_local), b_local, x_eval, y_eval);
+        template.fill_radial_col_and_rhs(radial_col, b_local, x_eval, y_eval);
+
+        // Zero-Phase-I warm-start for CRS cross-frontier LPs (e.g., Malmquist mixed-period LPs).
+        if config.rts == ReturnsToScale::Crs {
+            let j0 = if i < template.n_ref { i } else { 0 };
+            let x_ref_j0 = reference.dmu_inputs(j0)?;
+            let y_ref_j0 = reference.dmu_outputs(j0)?;
+            if let Some(analytic) =
+                template.build_crs_cross_basis(j0, x_ref_j0, y_ref_j0, x_eval, y_eval, warm_basis)
+            {
+                let warm = ws.solve_warm_basis_fast(
+                    q_struct,
+                    &template.a_base,
+                    Some(&template.a_rows_base),
+                    Some((template.n_ref, radial_col)),
+                    b_local,
+                    &template.c,
+                    warm_basis,
+                    solver.config(),
+                    true,
+                    true,
+                    Some(analytic),
+                )?;
+                if warm.status == LpStatus::Optimal {
+                    let score = match config.orientation {
+                        Orientation::Input => warm.objective_value,
+                        Orientation::Output => -warm.objective_value,
+                    };
+                    if score.is_finite() && score > 0.0 {
+                        ws.promote_basis_to_active(template.n_ref, &template.a_base, &template.c);
+                        return Ok(Some(score));
+                    }
+                }
+            }
+        }
 
         let fast = ws.solve_two_phase_flat(
             q_struct,
             q_total,
-            a_local,
-            Some(a_rows_local),
+            &a_two_phase,
+            Some(&template.a_rows_base),
+            Some((template.n_ref, radial_col)),
             b_local,
             &template.c,
             &init_basis,
             solver.config(),
+            true,
         )?;
         if fast.status == LpStatus::Optimal {
             let score = match config.orientation {
@@ -1995,6 +2505,7 @@ pub fn solve_dea_against_reference(
                 Orientation::Output => -fast.objective_value,
             };
             if score.is_finite() && score > 0.0 {
+                ws.promote_basis_to_active(template.n_ref, &template.a_base, &template.c);
                 return Ok(Some(score));
             }
         }
@@ -2030,35 +2541,52 @@ pub fn solve_dea_against_reference(
     };
 
     if threads <= 1 || n_eval < 8 {
-        let mut a_local = a_two_phase;
-        let mut a_rows_local = template.clone_rows_matrix();
+        let mut radial_col = vec![0.0_f64; p];
         let mut b_local = vec![0.0_f64; p];
+        let mut warm_basis = vec![0usize; p];
         let mut ws = StandardSimplexWorkspace::new(p, q_total);
+        ws.set_dea_pricing_structure(
+            template.n_ref,
+            (config.rts != ReturnsToScale::Crs).then_some(m + s),
+        );
+        ws.update_col_norms(q_struct, &template.a_base);
+        ws.reset_active_cols(q_struct, &template.a_base, &template.c, &slack_seed);
         for (i, slot) in out.iter_mut().enumerate().take(n_eval) {
-            *slot = eval_one(i, &mut a_local, &mut a_rows_local, &mut b_local, &mut ws)?;
+            *slot = eval_one(i, &mut radial_col, &mut b_local, &mut warm_basis, &mut ws)?;
         }
         return Ok(out);
     }
 
     let chunk_size = n_eval.div_ceil(threads);
-    let a_tpl_ref = &a_two_phase;
     let template_ref = &template;
+    let slack_seed_ref = &slack_seed;
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(threads);
         for (tid, out_chunk) in out.chunks_mut(chunk_size).enumerate() {
             let start = tid * chunk_size;
             let eval_ref = &eval_one;
             handles.push(scope.spawn(move || -> Result<()> {
-                let mut a_local = a_tpl_ref.clone();
-                let mut a_rows_local = template_ref.clone_rows_matrix();
+                let mut radial_col = vec![0.0_f64; p];
                 let mut b_local = vec![0.0_f64; p];
+                let mut warm_basis = vec![0usize; p];
                 let mut ws = StandardSimplexWorkspace::new(p, q_total);
+                ws.set_dea_pricing_structure(
+                    template_ref.n_ref,
+                    (config.rts != ReturnsToScale::Crs).then_some(m + s),
+                );
+                ws.update_col_norms(q_struct, &template_ref.a_base);
+                ws.reset_active_cols(
+                    q_struct,
+                    &template_ref.a_base,
+                    &template_ref.c,
+                    slack_seed_ref,
+                );
                 for (offset, slot) in out_chunk.iter_mut().enumerate() {
                     *slot = eval_ref(
                         start + offset,
-                        &mut a_local,
-                        &mut a_rows_local,
+                        &mut radial_col,
                         &mut b_local,
+                        &mut warm_basis,
                         &mut ws,
                     )?;
                 }

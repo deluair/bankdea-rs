@@ -5,8 +5,8 @@ use std::f64::consts::PI;
 
 use crate::data::DeaDataset;
 use crate::dea::{
-    resolve_num_threads, solve_stage1_scores_with_self_basis, BootstrapDeaWorkspace, Orientation,
-    ReturnsToScale,
+    resolve_num_threads, solve_stage1_scores_and_bases_with_self_basis, BootstrapDeaWorkspace,
+    Orientation, ReturnsToScale,
 };
 use crate::error::{BankdeaError, Result};
 use crate::linalg::{
@@ -399,14 +399,15 @@ pub fn simar_wilson_1998_bootstrap(
     let b_reps = config.replications;
     let threads = resolve_num_threads(config.num_threads).min(b_reps).max(1);
 
-    // 1. Original Stage 1 radial Farrell DEA scores.
-    let orig_opt = solve_stage1_scores_with_self_basis(
+    // 1. Original Stage 1 radial Farrell DEA scores & optimal bases for warm-starting replications.
+    let (orig_opt, orig_bases, _basis_p) = solve_stage1_scores_and_bases_with_self_basis(
         dataset,
         dataset,
         config.orientation,
         config.rts,
         &config.simplex,
         threads,
+        true,
     )?;
     let mut orig_scores = Vec::with_capacity(n);
     for (i, opt) in orig_opt.into_iter().enumerate() {
@@ -444,13 +445,18 @@ pub fn simar_wilson_1998_bootstrap(
         for (tid, out_chunk) in all_scores.chunks_mut(chunk_size * n).enumerate() {
             let start = tid * chunk_size;
             let orig_ref = &orig_scores;
+            let orig_bases_ref = &orig_bases;
             let seed_ref = &frontier_seed;
 
             handles.push(scope.spawn(move || -> Result<()> {
                 let mut beta_star = vec![0.0_f64; n];
                 let mut s_star = vec![0.0_f64; n];
-                let mut pseudo_in = x_orig.to_vec();
-                let mut pseudo_out = y_orig.to_vec();
+                let mut rank_idx: Vec<usize> = (0..n).collect();
+                let mut priority_seed = Vec::with_capacity(256);
+                let mut pseudo_buf = match config.orientation {
+                    Orientation::Input => vec![0.0_f64; x_orig.len()],
+                    Orientation::Output => vec![0.0_f64; y_orig.len()],
+                };
                 let mut dea_ws = BootstrapDeaWorkspace::new(
                     n,
                     m,
@@ -460,6 +466,15 @@ pub fn simar_wilson_1998_bootstrap(
                     &config.simplex,
                     seed_ref,
                 )?;
+                let q_slack_start = n + 1;
+                let q_total_s1 = n
+                    + 1
+                    + m
+                    + s
+                    + usize::from(matches!(
+                        config.rts,
+                        ReturnsToScale::Nirs | ReturnsToScale::Ndrs
+                    ));
 
                 for (offset, rep_out) in out_chunk.chunks_exact_mut(n).enumerate() {
                     let b = start + offset;
@@ -518,6 +533,29 @@ pub fn simar_wilson_1998_bootstrap(
                         }
                     }
 
+                    // Seed active pricing cache with pseudo-frontier candidates (s_star closest to 1.0).
+                    let n_slacks = q_total_s1 - q_slack_start;
+                    let k_front = 64usize.min(128usize.saturating_sub(n_slacks)).min(n);
+                    priority_seed.clear();
+                    if k_front > 0 && n > 32 {
+                        let cmp = |&a: &usize, &b_idx: &usize| match config.orientation {
+                            Orientation::Input => s_star[b_idx].total_cmp(&s_star[a]),
+                            Orientation::Output => s_star[a].total_cmp(&s_star[b_idx]),
+                        };
+                        if k_front < n {
+                            rank_idx.select_nth_unstable_by(k_front, cmp);
+                        }
+                        priority_seed.extend_from_slice(&rank_idx[..k_front]);
+                    }
+                    for slack_col in q_slack_start..q_total_s1 {
+                        priority_seed.push(slack_col);
+                    }
+                    let prio_opt = if n > 32 {
+                        Some(priority_seed.as_slice())
+                    } else {
+                        None
+                    };
+
                     // Update pseudo-frontier (X_b*, Y_b*) in-place (zero heap allocations).
                     match config.orientation {
                         Orientation::Input => {
@@ -527,9 +565,20 @@ pub fn simar_wilson_1998_bootstrap(
                                 scale_copy_fast4(
                                     ratio,
                                     &x_orig[off..off + m],
-                                    &mut pseudo_in[off..off + m],
+                                    &mut pseudo_buf[off..off + m],
                                 );
                             }
+                            dea_ws.evaluate_into_warm(
+                                x_orig,
+                                y_orig,
+                                &pseudo_buf,
+                                y_orig,
+                                true,
+                                false,
+                                Some(orig_bases_ref.as_slice()),
+                                prio_opt,
+                                rep_out,
+                            )?;
                         }
                         Orientation::Output => {
                             for j in 0..n {
@@ -538,13 +587,22 @@ pub fn simar_wilson_1998_bootstrap(
                                 scale_copy_fast4(
                                     ratio,
                                     &y_orig[off..off + s],
-                                    &mut pseudo_out[off..off + s],
+                                    &mut pseudo_buf[off..off + s],
                                 );
                             }
+                            dea_ws.evaluate_into_warm(
+                                x_orig,
+                                y_orig,
+                                x_orig,
+                                &pseudo_buf,
+                                false,
+                                true,
+                                Some(orig_bases_ref.as_slice()),
+                                prio_opt,
+                                rep_out,
+                            )?;
                         }
                     }
-
-                    dea_ws.evaluate_into(x_orig, y_orig, &pseudo_in, &pseudo_out, rep_out)?;
                 }
                 Ok(())
             }));
@@ -740,21 +798,23 @@ pub fn simar_wilson_2002_rts_test(
     let b_reps = config.replications;
     let threads = resolve_num_threads(config.num_threads).min(b_reps).max(1);
 
-    let h0_opt = solve_stage1_scores_with_self_basis(
+    let (h0_opt, h0_bases, _) = solve_stage1_scores_and_bases_with_self_basis(
         dataset,
         dataset,
         config.orientation,
         null_rts,
         &config.simplex,
         threads,
+        true,
     )?;
-    let vrs_opt = solve_stage1_scores_with_self_basis(
+    let (vrs_opt, vrs_bases, _) = solve_stage1_scores_and_bases_with_self_basis(
         dataset,
         dataset,
         config.orientation,
         ReturnsToScale::Vrs,
         &config.simplex,
         threads,
+        true,
     )?;
 
     let mut h0_scores = Vec::with_capacity(n);
@@ -798,14 +858,18 @@ pub fn simar_wilson_2002_rts_test(
         for (tid, stat_chunk) in stats_flat.chunks_mut(chunk_size).enumerate() {
             let start = tid * chunk_size;
             let h0_ref = &h0_scores;
+            let h0_bases_ref = &h0_bases;
+            let vrs_bases_ref = &vrs_bases;
             let h0_seed_ref = &h0_frontier_seed;
             let vrs_seed_ref = &vrs_frontier_seed;
 
             handles.push(scope.spawn(move || -> Result<()> {
                 let mut beta_star = vec![0.0_f64; n];
                 let mut s_star = vec![0.0_f64; n];
-                let mut pseudo_in = x_orig.to_vec();
-                let mut pseudo_out = y_orig.to_vec();
+                let mut pseudo_buf = match config.orientation {
+                    Orientation::Input => vec![0.0_f64; x_orig.len()],
+                    Orientation::Output => vec![0.0_f64; y_orig.len()],
+                };
                 let mut rep_h0 = vec![f64::NAN; n];
                 let mut rep_vrs = vec![f64::NAN; n];
                 let mut ws_h0 = BootstrapDeaWorkspace::new(
@@ -890,9 +954,31 @@ pub fn simar_wilson_2002_rts_test(
                                 scale_copy_fast4(
                                     ratio,
                                     &x_orig[off..off + m],
-                                    &mut pseudo_in[off..off + m],
+                                    &mut pseudo_buf[off..off + m],
                                 );
                             }
+                            ws_h0.evaluate_into_warm(
+                                &pseudo_buf,
+                                y_orig,
+                                &pseudo_buf,
+                                y_orig,
+                                true,
+                                false,
+                                Some(h0_bases_ref.as_slice()),
+                                None,
+                                &mut rep_h0,
+                            )?;
+                            ws_vrs.evaluate_into_warm(
+                                &pseudo_buf,
+                                y_orig,
+                                &pseudo_buf,
+                                y_orig,
+                                true,
+                                false,
+                                Some(vrs_bases_ref.as_slice()),
+                                None,
+                                &mut rep_vrs,
+                            )?;
                         }
                         Orientation::Output => {
                             for j in 0..n {
@@ -901,27 +987,33 @@ pub fn simar_wilson_2002_rts_test(
                                 scale_copy_fast4(
                                     ratio,
                                     &y_orig[off..off + s],
-                                    &mut pseudo_out[off..off + s],
+                                    &mut pseudo_buf[off..off + s],
                                 );
                             }
+                            ws_h0.evaluate_into_warm(
+                                x_orig,
+                                &pseudo_buf,
+                                x_orig,
+                                &pseudo_buf,
+                                false,
+                                true,
+                                Some(h0_bases_ref.as_slice()),
+                                None,
+                                &mut rep_h0,
+                            )?;
+                            ws_vrs.evaluate_into_warm(
+                                x_orig,
+                                &pseudo_buf,
+                                x_orig,
+                                &pseudo_buf,
+                                false,
+                                true,
+                                Some(vrs_bases_ref.as_slice()),
+                                None,
+                                &mut rep_vrs,
+                            )?;
                         }
                     }
-
-                    // Evaluate pseudo-sample against its own H0 and VRS frontiers (SW02 §3).
-                    ws_h0.evaluate_into(
-                        &pseudo_in,
-                        &pseudo_out,
-                        &pseudo_in,
-                        &pseudo_out,
-                        &mut rep_h0,
-                    )?;
-                    ws_vrs.evaluate_into(
-                        &pseudo_in,
-                        &pseudo_out,
-                        &pseudo_in,
-                        &pseudo_out,
-                        &mut rep_vrs,
-                    )?;
 
                     let mut all_valid = true;
                     for i in 0..n {

@@ -1543,6 +1543,7 @@ def main() -> None:
         "engine": "python_scipy_highs",
         "solver": "scipy.optimize.linprog(highs-ds/highs) + scipy.optimize.minimize(trust-ncg/BFGS)",
         "peak_rss_mb": peak_rss_mb(),
+        "scale_ms_median": float(scale_res["deterministic_median_ms"]) if scale_res else None,
         "parity": parity_res,
         "scale": scale_res,
     }
@@ -1552,6 +1553,7 @@ def main() -> None:
     summary = {
         "output": str(args.output),
         "peak_rss_mb": payload["peak_rss_mb"],
+        "scale_ms_median": payload["scale_ms_median"],
         "parity_elapsed_ms": parity_res["elapsed_ms"],
         "parity_stage_ms": parity_res["stage_ms"],
         "scale_deterministic_median_ms": scale_res["deterministic_median_ms"] if scale_res else None,

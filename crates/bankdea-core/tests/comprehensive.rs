@@ -1517,3 +1517,162 @@ fn test_rts_hypothesis_tests_sandwich_cluster_and_streaming_io() {
         "Community Bank"
     );
 }
+
+#[test]
+fn test_blocked_dense_linalg_over_64x64() {
+    let mut rng = Xoshiro256PlusPlus::from_seed(2026_1229);
+
+    // 1. Blocked mat_mul (97 x 83) * (83 x 71) vs naive Kahan reference.
+    let (m, k, n) = (97usize, 83usize, 71usize);
+    let a_data: Vec<f64> = (0..m * k).map(|_| rng.next_standard_normal()).collect();
+    let b_data: Vec<f64> = (0..k * n).map(|_| rng.next_standard_normal()).collect();
+    let a = DenseMatrix::from_row_major(m, k, a_data.clone()).expect("a");
+    let b = DenseMatrix::from_row_major(k, n, b_data.clone()).expect("b");
+    let c = a.mat_mul(&b).expect("blocked mat_mul");
+    let mut max_mm_err = 0.0_f64;
+    for i in 0..m {
+        for j in 0..n {
+            let mut sum = 0.0_f64;
+            for r in 0..k {
+                sum += a_data[i * k + r] * b_data[r * n + j];
+            }
+            let err = (c.get(i, j).expect("c") - sum).abs();
+            if err > max_mm_err {
+                max_mm_err = err;
+            }
+        }
+    }
+    assert!(
+        max_mm_err <= 1e-11,
+        "blocked mat_mul max err {max_mm_err:.3e} > 1e-11"
+    );
+
+    // 2. Blocked transpose (97 x 83).
+    let at = a.transpose().expect("blocked transpose");
+    assert_eq!(at.nrows(), k);
+    assert_eq!(at.ncols(), m);
+    for i in 0..m {
+        for j in 0..k {
+            assert_eq!(at.get(j, i).expect("at"), a.get(i, j).expect("a"));
+        }
+    }
+
+    // 3. Blocked xt_x (97 x 83 -> 83 x 83) vs A^T * A.
+    let gram = a.xt_x().expect("blocked xt_x");
+    let gram_ref = at.mat_mul(&a).expect("at * a");
+    let mut max_gram_err = 0.0_f64;
+    for i in 0..k {
+        for j in 0..k {
+            let gij = gram.get(i, j).expect("gij");
+            let gji = gram.get(j, i).expect("gji");
+            assert_eq!(gij, gji, "xt_x must be bitwise symmetric");
+            let err = (gij - gram_ref.get(i, j).expect("ref")).abs();
+            if err > max_gram_err {
+                max_gram_err = err;
+            }
+        }
+    }
+    assert!(
+        max_gram_err <= 1e-11,
+        "blocked xt_x max err {max_gram_err:.3e} > 1e-11"
+    );
+
+    // 4. Blocked Cholesky on 97 x 97 SPD matrix (A^T A + 5 I).
+    let sq_n = 97usize;
+    let sq_raw: Vec<f64> = (0..sq_n * sq_n)
+        .map(|_| rng.next_standard_normal() * 0.1)
+        .collect();
+    let sq_mat = DenseMatrix::from_row_major(sq_n, sq_n, sq_raw).expect("sq_mat");
+    let mut spd = sq_mat.xt_x().expect("sq xt_x");
+    for i in 0..sq_n {
+        let cur = spd.get(i, i).expect("diag");
+        spd.set(i, i, cur + 5.0).expect("set diag");
+    }
+    let rhs: Vec<f64> = (0..sq_n).map(|_| rng.next_standard_normal()).collect();
+    let chol = CholeskyFactorization::factorize(&spd).expect("blocked cholesky");
+    let x_chol = chol.solve(&rhs).expect("chol solve");
+    let ax_chol = spd.mat_vec(&x_chol).expect("spd * x_chol");
+    let mut max_chol_res = 0.0_f64;
+    for i in 0..sq_n {
+        max_chol_res = max_chol_res.max((ax_chol[i] - rhs[i]).abs());
+    }
+    assert!(
+        max_chol_res <= 1e-11,
+        "blocked cholesky residual {max_chol_res:.3e} > 1e-11"
+    );
+
+    // 5. Blocked LU on non-symmetric 97 x 97 well-conditioned matrix.
+    let mut ns_data: Vec<f64> = (0..sq_n * sq_n)
+        .map(|_| rng.next_standard_normal() * 0.1)
+        .collect();
+    for i in 0..sq_n {
+        ns_data[i * sq_n + i] += 4.0;
+    }
+    let ns_mat = DenseMatrix::from_row_major(sq_n, sq_n, ns_data).expect("ns_mat");
+    let lu = LuFactorization::factorize(&ns_mat).expect("blocked lu");
+    let x_lu = lu.solve(&rhs).expect("lu solve");
+    let ax_lu = ns_mat.mat_vec(&x_lu).expect("ns * x_lu");
+    let mut max_lu_res = 0.0_f64;
+    for i in 0..sq_n {
+        max_lu_res = max_lu_res.max((ax_lu[i] - rhs[i]).abs());
+    }
+    assert!(
+        max_lu_res <= 1e-11,
+        "blocked LU solve residual {max_lu_res:.3e} > 1e-11"
+    );
+    let xt_lu = lu.solve_transpose(&rhs).expect("lu solve_transpose");
+    let atx_lu = ns_mat.xt_y(&xt_lu).expect("ns^T * xt_lu");
+    let mut max_lut_res = 0.0_f64;
+    for i in 0..sq_n {
+        max_lut_res = max_lut_res.max((atx_lu[i] - rhs[i]).abs());
+    }
+    assert!(
+        max_lut_res <= 1e-11,
+        "blocked LU transpose solve residual {max_lut_res:.3e} > 1e-11"
+    );
+
+    // 6. Blocked Compact-WY QR on tall 131 x 73 matrix: verify Q^T Q = I, Q R = A, and LS solve.
+    let (qm, qn) = (131usize, 73usize);
+    let q_src: Vec<f64> = (0..qm * qn).map(|_| rng.next_standard_normal()).collect();
+    let a_qr = DenseMatrix::from_row_major(qm, qn, q_src).expect("a_qr");
+    let qr = QrFactorization::factorize(&a_qr).expect("blocked qr");
+    let q_mat = qr.q_matrix().expect("q_matrix");
+    let r_mat = qr.r_matrix().expect("r_matrix");
+    let qtq = q_mat.xt_x().expect("qtq");
+    let mut max_orth_err = 0.0_f64;
+    for i in 0..qn {
+        for j in 0..qn {
+            let target = if i == j { 1.0 } else { 0.0 };
+            max_orth_err = max_orth_err.max((qtq.get(i, j).expect("qtq") - target).abs());
+        }
+    }
+    assert!(
+        max_orth_err <= 1e-11,
+        "blocked QR orthogonality err {max_orth_err:.3e} > 1e-11"
+    );
+
+    let qr_prod = q_mat.mat_mul(&r_mat).expect("Q * R");
+    let mut max_recon_err = 0.0_f64;
+    for i in 0..qm {
+        for j in 0..qn {
+            max_recon_err = max_recon_err
+                .max((qr_prod.get(i, j).expect("qr") - a_qr.get(i, j).expect("a")).abs());
+        }
+    }
+    assert!(
+        max_recon_err <= 1e-11,
+        "blocked QR reconstruction err {max_recon_err:.3e} > 1e-11"
+    );
+
+    let true_beta: Vec<f64> = (0..qn).map(|_| rng.next_standard_normal()).collect();
+    let y_exact = a_qr.mat_vec(&true_beta).expect("A * beta");
+    let beta_ls = qr.solve_least_squares(&y_exact).expect("qr ls");
+    let mut max_ls_err = 0.0_f64;
+    for j in 0..qn {
+        max_ls_err = max_ls_err.max((beta_ls[j] - true_beta[j]).abs());
+    }
+    assert!(
+        max_ls_err <= 1e-11,
+        "blocked QR least-squares err {max_ls_err:.3e} > 1e-11"
+    );
+}

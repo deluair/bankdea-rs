@@ -6,7 +6,7 @@
 //! anti-cycling fallback, and post-solve primal/dual/strong-duality residual checks.
 
 use crate::error::{BankdeaError, Result};
-use crate::linalg::{axpy_neg_fast4, dot_fast4, LuFactorization};
+use crate::linalg::{axpy_neg_fast4, axpy_pos_fast4, dot_fast4, LuFactorization};
 
 /// Objective optimization sense of a linear program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,7 +475,7 @@ impl SimplexSolver {
             // Drive any degenerate (zero-valued) artificial variables out of the basis.
             let mut rows_to_drop: Vec<usize> = Vec::new();
             let mut basis_slots_to_drop: Vec<usize> = Vec::new();
-            factorize_basis_into(p_cur, &a_work, &basis, &mut ws.b_mat, &mut ws.lu)?;
+            factorize_basis_into(p_cur, &a_work, None, &basis, &mut ws.b_mat, &mut ws.lu)?;
             let mut e_vec = vec![0.0_f64; p_cur];
             let mut rho = vec![0.0_f64; p_cur];
 
@@ -506,7 +506,14 @@ impl SimplexSolver {
                         is_basic[old_art] = false;
                         is_basic[j_enter] = true;
                         basis[k] = j_enter;
-                        factorize_basis_into(p_cur, &a_work, &basis, &mut ws.b_mat, &mut ws.lu)?;
+                        factorize_basis_into(
+                            p_cur,
+                            &a_work,
+                            None,
+                            &basis,
+                            &mut ws.b_mat,
+                            &mut ws.lu,
+                        )?;
                     } else {
                         // Artificial column basis[k] is a unit vector e_{r_star}; drop constraint
                         // row r_star (which is linearly dependent on the remaining rows) and basis
@@ -766,6 +773,10 @@ impl SimplexSolver {
     }
 }
 
+/// Maximum packed active-column candidate capacity for L1-resident SIMD partial pricing.
+/// Sized at 128 so `6 * 128 * 8 = 6 KiB` stays L1d-resident even with 2 SMT threads per core.
+pub(crate) const ACTIVE_CAP: usize = 128;
+
 /// Reusable zero-allocation workspace for solving batches of standard-form LPs sharing
 /// a flat column-major constraint matrix layout (used internally by DEA, Malmquist, and bootstrap).
 pub(crate) struct StandardSimplexWorkspace {
@@ -778,7 +789,241 @@ pub(crate) struct StandardSimplexWorkspace {
     rho: Vec<f64>,
     /// Optional active-column candidate list for exact two-level partial pricing.
     active_cols: Vec<usize>,
+    /// Active lambda columns (`col < zero_cost_prefix`) packed into `active_rows_lam` (`p_scan x ACTIVE_CAP`).
+    active_lam_cols: Vec<usize>,
+    /// Remaining active columns (radial / slack / non-zero-cost) checked in a tiny scalar tail.
+    active_extra_cols: Vec<usize>,
     in_active: Vec<bool>,
+    /// Rotating eviction cursor into `active_lam_cols` for dynamic frontier adaptation.
+    active_evict_cursor: usize,
+    /// Packed row-major mirror (`p_scan x ACTIVE_CAP`) of `active_lam_cols` for L1-resident SIMD pricing.
+    active_rows_lam: Vec<f64>,
+    /// Column inverse L2 norms (`ACTIVE_CAP`) corresponding to `active_lam_cols`.
+    active_lam_inv_norm: Vec<f64>,
+    /// Maximum inverse L2 norm across `active_lam_cols` for exact branchless pruning.
+    active_lam_max_inv_norm: f64,
+    /// Prefix length `0..zero_cost_prefix` whose objective cost `c[j]` is identically `0.0`.
+    zero_cost_prefix: usize,
+    /// Optional row index where every column `0..zero_cost_prefix` equals `1.0` (VRS/NIRS/NDRS convexity row).
+    unit_row: Option<usize>,
+    /// Column inverse L2 norms (`q`) for scale-invariant full pricing.
+    col_inv_norm: Vec<f64>,
+    /// Maximum inverse L2 norm across `0..zero_cost_prefix` for exact branchless pruning.
+    lam_max_inv_norm: f64,
+    /// Optional cached full-pricing `active_cap` override.
+    active_cap: usize,
+}
+
+/// Precomputed closed-form inverse descriptor for DEA `self_init_basis` and `crs_cross_basis`
+/// (`p <= 32`), eliminating initial `p x p` LU factorization and `p` forward/back solves.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeaAnalyticBasis {
+    pub is_input: bool,
+    pub has_rts_row: bool,
+    pub m: usize,
+    pub s: usize,
+    pub r0: usize,
+    pub k0: usize,
+    pub ref_col_idx: usize,
+}
+
+/// Fills `inv_b` (`p x p` row-major) and `x_b` (`p`) analytically for a DEA self/cross basis.
+/// Returns `false` if any pivot denominator is tiny/non-finite so caller falls back to LU.
+#[inline]
+fn init_dea_basis_inv_and_xb(
+    spec: DeaAnalyticBasis,
+    p: usize,
+    a_cols: &[f64],
+    radial_col: &[f64],
+    b: &[f64],
+    inv_b: &mut [f64],
+    x_b: &mut [f64],
+) -> bool {
+    let m = spec.m;
+    let s = spec.s;
+    let r0 = spec.r0;
+    let k0 = spec.k0;
+    let ref_col = &a_cols[spec.ref_col_idx * p..(spec.ref_col_idx + 1) * p];
+    inv_b[..p * p].fill(0.0);
+
+    match (spec.is_input, spec.has_rts_row) {
+        (true, true) => {
+            let rts_row = m + s;
+            let gamma = -radial_col[r0];
+            if !gamma.is_finite() || gamma <= 1e-12 {
+                return false;
+            }
+            let inv_g = 1.0 / gamma;
+            let t0 = ref_col[r0] * inv_g;
+            if !t0.is_finite() {
+                return false;
+            }
+            inv_b[r0] = -inv_g;
+            inv_b[rts_row] = t0;
+            inv_b[p + rts_row] = 1.0;
+
+            let z1 = b[rts_row];
+            let z0 = t0 * z1 - inv_g * b[r0];
+            x_b[0] = z0;
+            x_b[1] = z1;
+
+            let mut pos = 2usize;
+            for r in 0..m {
+                if r != r0 {
+                    let row = &mut inv_b[pos * p..(pos + 1) * p];
+                    let rad_r = radial_col[r];
+                    let ref_r = ref_col[r];
+                    row[r] = 1.0;
+                    row[r0] = rad_r * inv_g;
+                    row[rts_row] = -rad_r * t0 - ref_r;
+                    x_b[pos] = b[r] - rad_r * z0 - ref_r * z1;
+                    pos += 1;
+                }
+            }
+            for k in 0..s {
+                let row = &mut inv_b[pos * p..(pos + 1) * p];
+                let ref_k = ref_col[m + k];
+                row[m + k] = -1.0;
+                row[rts_row] = ref_k;
+                x_b[pos] = ref_k * z1 - b[m + k];
+                pos += 1;
+            }
+        }
+        (false, true) => {
+            let rts_row = m + s;
+            let gamma = -radial_col[m + k0];
+            if !gamma.is_finite() || gamma <= 1e-12 {
+                return false;
+            }
+            let inv_g = 1.0 / gamma;
+            let t0 = ref_col[m + k0] * inv_g;
+            if !t0.is_finite() {
+                return false;
+            }
+            inv_b[m + k0] = -inv_g;
+            inv_b[rts_row] = t0;
+            inv_b[p + rts_row] = 1.0;
+
+            let z1 = b[rts_row];
+            let z0 = t0 * z1 - inv_g * b[m + k0];
+            x_b[0] = z0;
+            x_b[1] = z1;
+
+            let mut pos = 2usize;
+            for r in 0..m {
+                let row = &mut inv_b[pos * p..(pos + 1) * p];
+                let ref_r = ref_col[r];
+                row[r] = 1.0;
+                row[rts_row] = -ref_r;
+                x_b[pos] = b[r] - ref_r * z1;
+                pos += 1;
+            }
+            for k in 0..s {
+                if k != k0 {
+                    let row = &mut inv_b[pos * p..(pos + 1) * p];
+                    let rad_k = radial_col[m + k];
+                    let ref_k = ref_col[m + k];
+                    row[m + k] = -1.0;
+                    row[m + k0] = -rad_k * inv_g;
+                    row[rts_row] = rad_k * t0 + ref_k;
+                    x_b[pos] = rad_k * z0 + ref_k * z1 - b[m + k];
+                    pos += 1;
+                }
+            }
+        }
+        (true, false) => {
+            let gamma = -radial_col[r0];
+            let beta = ref_col[m + k0];
+            if !gamma.is_finite() || gamma <= 1e-12 || !beta.is_finite() || beta <= 1e-12 {
+                return false;
+            }
+            let inv_g = 1.0 / gamma;
+            let inv_b0 = 1.0 / beta;
+            let t0 = ref_col[r0] * inv_g * inv_b0;
+            if !t0.is_finite() {
+                return false;
+            }
+            inv_b[r0] = -inv_g;
+            inv_b[m + k0] = t0;
+            inv_b[p + m + k0] = inv_b0;
+
+            let z1 = inv_b0 * b[m + k0];
+            let z0 = t0 * b[m + k0] - inv_g * b[r0];
+            x_b[0] = z0;
+            x_b[1] = z1;
+
+            let mut pos = 2usize;
+            for r in 0..m {
+                if r != r0 {
+                    let row = &mut inv_b[pos * p..(pos + 1) * p];
+                    let rad_r = radial_col[r];
+                    let ref_r = ref_col[r];
+                    row[r] = 1.0;
+                    row[r0] = rad_r * inv_g;
+                    row[m + k0] = -rad_r * t0 - ref_r * inv_b0;
+                    x_b[pos] = b[r] - rad_r * z0 - ref_r * z1;
+                    pos += 1;
+                }
+            }
+            for k in 0..s {
+                if k != k0 {
+                    let row = &mut inv_b[pos * p..(pos + 1) * p];
+                    let ref_k = ref_col[m + k];
+                    row[m + k] = -1.0;
+                    row[m + k0] = ref_k * inv_b0;
+                    x_b[pos] = ref_k * z1 - b[m + k];
+                    pos += 1;
+                }
+            }
+        }
+        (false, false) => {
+            let gamma = -radial_col[m + k0];
+            let alpha = ref_col[r0];
+            if !gamma.is_finite() || gamma <= 1e-12 || !alpha.is_finite() || alpha <= 1e-12 {
+                return false;
+            }
+            let inv_g = 1.0 / gamma;
+            let inv_a = 1.0 / alpha;
+            let t0 = ref_col[m + k0] * inv_g * inv_a;
+            if !t0.is_finite() {
+                return false;
+            }
+            inv_b[m + k0] = -inv_g;
+            inv_b[r0] = t0;
+            inv_b[p + r0] = inv_a;
+
+            let z1 = inv_a * b[r0];
+            let z0 = t0 * b[r0] - inv_g * b[m + k0];
+            x_b[0] = z0;
+            x_b[1] = z1;
+
+            let mut pos = 2usize;
+            for r in 0..m {
+                if r != r0 {
+                    let row = &mut inv_b[pos * p..(pos + 1) * p];
+                    let ref_r = ref_col[r];
+                    row[r] = 1.0;
+                    row[r0] = -ref_r * inv_a;
+                    x_b[pos] = b[r] - ref_r * z1;
+                    pos += 1;
+                }
+            }
+            for k in 0..s {
+                if k != k0 {
+                    let row = &mut inv_b[pos * p..(pos + 1) * p];
+                    let rad_k = radial_col[m + k];
+                    let ref_k = ref_col[m + k];
+                    row[m + k] = -1.0;
+                    row[m + k0] = -rad_k * inv_g;
+                    row[r0] = rad_k * t0 + ref_k * inv_a;
+                    x_b[pos] = rad_k * z0 + ref_k * z1 - b[m + k];
+                    pos += 1;
+                }
+            }
+        }
+    }
+
+    inv_b[..p * p].iter().all(|v| v.is_finite()) && x_b[..p].iter().all(|v| v.is_finite())
 }
 
 /// Zero-allocation stack outcome of a fast standard-form simplex solve inside [`StandardSimplexWorkspace`].
@@ -801,29 +1046,195 @@ impl StandardSimplexWorkspace {
             c_phase1: vec![0.0_f64; max_cols],
             e_vec: vec![0.0_f64; p],
             rho: vec![0.0_f64; p],
-            active_cols: Vec::with_capacity(max_cols.min(256)),
+            active_cols: Vec::with_capacity(ACTIVE_CAP),
+            active_lam_cols: Vec::with_capacity(ACTIVE_CAP),
+            active_extra_cols: Vec::with_capacity(32),
             in_active: vec![false; max_cols],
+            active_evict_cursor: 0,
+            active_rows_lam: vec![0.0_f64; p * ACTIVE_CAP],
+            active_lam_inv_norm: vec![1.0_f64; ACTIVE_CAP],
+            active_lam_max_inv_norm: 1.0,
+            zero_cost_prefix: 0,
+            unit_row: None,
+            col_inv_norm: vec![1.0_f64; max_cols],
+            lam_max_inv_norm: 1.0,
+            active_cap: ACTIVE_CAP,
         }
     }
 
-    /// Resets and seeds the active-column candidate set for exact two-level partial pricing.
+    /// Declares DEA Stage 1 structure so pricing folds `unit_row` (convexity row of all `1.0`s)
+    /// into the threshold and skips `c[j]` loads across the zero-cost lambda prefix `0..n_lambda`.
+    pub(crate) fn set_dea_pricing_structure(&mut self, n_lambda: usize, unit_row: Option<usize>) {
+        self.zero_cost_prefix = n_lambda;
+        self.unit_row = unit_row;
+    }
+
+    /// Computes per-column inverse L2 norms for scale-invariant steepest-direction pricing.
+    pub(crate) fn update_col_norms(&mut self, q: usize, a_cols: &[f64]) {
+        if self.col_inv_norm.len() < q {
+            self.col_inv_norm.resize(q, 1.0);
+        }
+        let p = self.p;
+        let mut max_lam = 0.0_f64;
+        for j in 0..q {
+            let col = &a_cols[j * p..(j + 1) * p];
+            let sq = dot_fast4(col, col);
+            let inv = if sq > 1e-24 { 1.0 / sq.sqrt() } else { 1.0 };
+            self.col_inv_norm[j] = inv;
+            if j < self.zero_cost_prefix && inv > max_lam {
+                max_lam = inv;
+            }
+        }
+        self.lam_max_inv_norm = if max_lam > 0.0 { max_lam } else { 1.0 };
+    }
+
+    /// Updates per-column inverse L2 norms directly from precomputed slice `inv_norms[..q]`,
+    /// avoiding redundant `y` inner products when only `ref_x` changed in bootstrap loops.
+    pub(crate) fn set_col_norms_from_slice(&mut self, q: usize, inv_norms: &[f64]) {
+        if self.col_inv_norm.len() < q {
+            self.col_inv_norm.resize(q, 1.0);
+        }
+        self.col_inv_norm[..q].copy_from_slice(&inv_norms[..q]);
+        let mut max_lam = 0.0_f64;
+        let n_lam = self.zero_cost_prefix.min(q);
+        for &inv in &self.col_inv_norm[..n_lam] {
+            if inv > max_lam {
+                max_lam = inv;
+            }
+        }
+        self.lam_max_inv_norm = if max_lam > 0.0 { max_lam } else { 1.0 };
+    }
+
+    #[inline]
+    fn push_active_col(&mut self, col: usize, a_cols: &[f64]) {
+        let p = self.p;
+        self.in_active[col] = true;
+        self.active_cols.push(col);
+        if col < self.zero_cost_prefix {
+            let slot = self.active_lam_cols.len();
+            self.active_lam_cols.push(col);
+            let src = &a_cols[col * p..(col + 1) * p];
+            let p_scan = if self.unit_row == Some(p - 1) {
+                p - 1
+            } else {
+                p
+            };
+            for r in 0..p_scan {
+                self.active_rows_lam[r * ACTIVE_CAP + slot] = src[r];
+            }
+            let inv = self.col_inv_norm.get(col).copied().unwrap_or(1.0);
+            self.active_lam_inv_norm[slot] = inv;
+            if inv > self.active_lam_max_inv_norm {
+                self.active_lam_max_inv_norm = inv;
+            }
+        } else {
+            self.active_extra_cols.push(col);
+        }
+    }
+
+    #[inline]
+    fn admit_lam_col_dynamic(&mut self, col: usize, a_cols: &[f64]) {
+        if col >= self.zero_cost_prefix || col >= self.in_active.len() || self.in_active[col] {
+            return;
+        }
+        let max_lam_slots = self
+            .active_cap
+            .min(ACTIVE_CAP)
+            .saturating_sub(self.active_extra_cols.len());
+        if max_lam_slots == 0 {
+            return;
+        }
+        if self.active_lam_cols.len() < max_lam_slots {
+            self.push_active_col(col, a_cols);
+            return;
+        }
+        let slot = self.active_evict_cursor % self.active_lam_cols.len();
+        self.active_evict_cursor = self.active_evict_cursor.wrapping_add(1);
+        let old_col = self.active_lam_cols[slot];
+        if old_col < self.in_active.len() {
+            self.in_active[old_col] = false;
+        }
+        self.in_active[col] = true;
+        self.active_lam_cols[slot] = col;
+        let p = self.p;
+        let src = &a_cols[col * p..(col + 1) * p];
+        let p_scan = if self.unit_row == Some(p - 1) {
+            p - 1
+        } else {
+            p
+        };
+        for (r, &v) in src.iter().enumerate().take(p_scan) {
+            self.active_rows_lam[r * ACTIVE_CAP + slot] = v;
+        }
+        let inv = self.col_inv_norm.get(col).copied().unwrap_or(1.0);
+        let old_inv = self.active_lam_inv_norm[slot];
+        self.active_lam_inv_norm[slot] = inv;
+        if inv > self.active_lam_max_inv_norm {
+            self.active_lam_max_inv_norm = inv;
+        } else if old_inv >= self.active_lam_max_inv_norm {
+            let mut m = 0.0_f64;
+            for &x in &self.active_lam_inv_norm[..self.active_lam_cols.len()] {
+                if x > m {
+                    m = x;
+                }
+            }
+            self.active_lam_max_inv_norm = if m > 0.0 { m } else { 1.0 };
+        }
+    }
+
+    /// Resets and seeds the packed L1-resident active-column candidate set for exact two-level partial pricing.
     ///
     /// Partial pricing never approximates optimality: simplex only terminates after a full
     /// pricing scan over all `0..q` columns confirms every reduced cost is `>= -opt_tol`.
-    pub(crate) fn reset_active_cols(&mut self, q: usize, seed_cols: &[usize]) {
+    pub(crate) fn reset_active_cols(
+        &mut self,
+        q: usize,
+        a_cols: &[f64],
+        _c: &[f64],
+        seed_cols: &[usize],
+    ) {
         if self.in_active.len() < q {
             self.in_active.resize(q, false);
         }
-        for &c in &self.active_cols {
-            if c < self.in_active.len() {
-                self.in_active[c] = false;
+        for &col in &self.active_lam_cols {
+            if col < self.in_active.len() {
+                self.in_active[col] = false;
+            }
+        }
+        for &col in &self.active_extra_cols {
+            if col < self.in_active.len() {
+                self.in_active[col] = false;
             }
         }
         self.active_cols.clear();
+        self.active_lam_cols.clear();
+        self.active_extra_cols.clear();
+        self.active_evict_cursor = 0;
+        self.active_lam_max_inv_norm = 0.0;
+        let cap = self.active_cap.min(ACTIVE_CAP);
         for &col in seed_cols {
-            if col < q && !self.in_active[col] {
-                self.in_active[col] = true;
-                self.active_cols.push(col);
+            if col < q && !self.in_active[col] && self.active_cols.len() < cap {
+                self.push_active_col(col, a_cols);
+            }
+        }
+        if self.active_lam_max_inv_norm <= 0.0 {
+            self.active_lam_max_inv_norm = 1.0;
+        }
+    }
+
+    /// Promotes optimal-basis columns `< max_col` into the packed L1-resident active candidate set,
+    /// using rotating eviction once the cache reaches `ACTIVE_CAP` so active peers stay fresh.
+    pub(crate) fn promote_basis_to_active(&mut self, max_col: usize, a_cols: &[f64], _c: &[f64]) {
+        let p = self.p;
+        let cap = self.active_cap.min(ACTIVE_CAP);
+        for k in 0..p {
+            let col = self.basis[k];
+            if col < max_col && col < self.in_active.len() && !self.in_active[col] {
+                if col < self.zero_cost_prefix {
+                    self.admit_lam_col_dynamic(col, a_cols);
+                } else if self.active_cols.len() < cap {
+                    self.push_active_col(col, a_cols);
+                }
             }
         }
     }
@@ -846,6 +1257,7 @@ impl StandardSimplexWorkspace {
     fn verify_current_solution(
         &self,
         a_cols: &[f64],
+        override_col: Option<(usize, &[f64])>,
         b: &[f64],
         c: &[f64],
         config: &SimplexConfig,
@@ -879,7 +1291,8 @@ impl StandardSimplexWorkspace {
             for k in 0..p {
                 let val = x_b[k].max(0.0);
                 if val != 0.0 {
-                    lhs += a_cols[self.basis[k] * p + r] * val;
+                    let col = get_col(self.basis[k], p, a_cols, override_col);
+                    lhs += col[r] * val;
                 }
             }
             let err = (lhs - b[r]).abs();
@@ -915,19 +1328,25 @@ impl StandardSimplexWorkspace {
         }
     }
 
-    /// Accelerated warm-start solve using optional row-major `a_rows` (for 4-wide vertical
-    /// SIMD full pricing) and optional two-level exact active-column candidate pricing.
+    /// Accelerated warm-start solve using optional shared read-only row-major `a_rows`
+    /// (for 4-wide vertical SIMD full pricing), optional single-column override `override_col`
+    /// (eliminating per-thread matrix cloning in multi-threaded DEA), optional analytic
+    /// closed-form initial basis inverse `analytic_basis`, and optional packed two-level
+    /// exact active-column candidate pricing.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn solve_warm_basis_fast(
         &mut self,
         q: usize,
         a_cols: &[f64],
         a_rows: Option<&[f64]>,
+        override_col: Option<(usize, &[f64])>,
         b: &[f64],
         c: &[f64],
         init_basis: &[usize],
         config: &SimplexConfig,
         use_active_pricing: bool,
+        use_col_norms: bool,
+        analytic_basis: Option<DeaAnalyticBasis>,
     ) -> Result<FastLpOutcome> {
         let p = self.p;
         if self.is_basic.len() < q {
@@ -939,11 +1358,21 @@ impl StandardSimplexWorkspace {
             self.is_basic[col] = true;
         }
 
-        let active_opt = if use_active_pricing && q > 32 {
-            if self.in_active.len() < q {
-                self.in_active.resize(q, false);
-            }
-            Some((&mut self.active_cols, &mut self.in_active[..q]))
+        let active_opt = if use_active_pricing && q > 32 && !self.active_cols.is_empty() {
+            Some(ActiveCacheView {
+                lam_cols: &self.active_lam_cols,
+                extra_cols: &self.active_extra_cols,
+                rows_lam: &self.active_rows_lam,
+                lam_inv_norm: &self.active_lam_inv_norm,
+                lam_max_inv_norm: self.active_lam_max_inv_norm,
+                zero_cost_prefix: self.zero_cost_prefix,
+                unit_row: self.unit_row,
+            })
+        } else {
+            None
+        };
+        let norm_opt = if use_col_norms && self.col_inv_norm.len() >= q {
+            Some(&self.col_inv_norm[..q])
         } else {
             None
         };
@@ -953,6 +1382,7 @@ impl StandardSimplexWorkspace {
             q,
             a_cols,
             a_rows,
+            override_col,
             b,
             c,
             &mut self.basis,
@@ -961,10 +1391,17 @@ impl StandardSimplexWorkspace {
             config.max_iterations,
             &mut self.scratch,
             active_opt,
+            norm_opt,
+            self.zero_cost_prefix,
+            self.unit_row,
+            self.lam_max_inv_norm,
+            analytic_basis,
         )?;
 
         Ok(match kstatus {
-            KernelStatus::Optimal => self.verify_current_solution(a_cols, b, c, config),
+            KernelStatus::Optimal => {
+                self.verify_current_solution(a_cols, override_col, b, c, config)
+            }
             KernelStatus::Unbounded => FastLpOutcome {
                 status: LpStatus::Unbounded,
                 objective_value: f64::NEG_INFINITY,
@@ -992,10 +1429,12 @@ impl StandardSimplexWorkspace {
         q_total: usize,
         a_cols: &[f64],
         a_rows_struct: Option<&[f64]>,
+        override_col: Option<(usize, &[f64])>,
         b: &[f64],
         c: &[f64],
         init_basis: &[usize],
         config: &SimplexConfig,
+        use_active_pricing: bool,
     ) -> Result<FastLpOutcome> {
         let p = self.p;
         if self.is_basic.len() < q_total {
@@ -1014,10 +1453,12 @@ impl StandardSimplexWorkspace {
         if q_total > q_struct {
             self.c_phase1[..q_struct].fill(0.0);
             self.c_phase1[q_struct..q_total].fill(1.0);
-            let (p1_status, p1_iters) = run_revised_simplex(
+            let (p1_status, p1_iters) = run_revised_simplex_core(
                 p,
                 q_total,
                 a_cols,
+                None,
+                override_col,
                 b,
                 &self.c_phase1[..q_total],
                 &mut self.basis,
@@ -1025,6 +1466,12 @@ impl StandardSimplexWorkspace {
                 config,
                 config.max_iterations,
                 &mut self.scratch,
+                None,
+                None,
+                0,
+                None,
+                1.0,
+                None,
             )?;
             total_iters += p1_iters;
             match p1_status {
@@ -1061,6 +1508,7 @@ impl StandardSimplexWorkspace {
             if factorize_basis_into(
                 p,
                 a_cols,
+                override_col,
                 &self.basis,
                 &mut self.scratch.b_mat,
                 &mut self.scratch.lu,
@@ -1097,7 +1545,7 @@ impl StandardSimplexWorkspace {
                         if self.is_basic[j] {
                             continue;
                         }
-                        let col = &a_cols[j * p..(j + 1) * p];
+                        let col = get_col(j, p, a_cols, override_col);
                         let av = dot_fast4(&self.rho, col).abs();
                         if av > best_piv {
                             best_piv = av;
@@ -1112,6 +1560,7 @@ impl StandardSimplexWorkspace {
                         if factorize_basis_into(
                             p,
                             a_cols,
+                            override_col,
                             &self.basis,
                             &mut self.scratch.b_mat,
                             &mut self.scratch.lu,
@@ -1133,12 +1582,27 @@ impl StandardSimplexWorkspace {
             }
         }
 
+        let active_opt = if use_active_pricing && q_struct > 32 && !self.active_cols.is_empty() {
+            Some(ActiveCacheView {
+                lam_cols: &self.active_lam_cols,
+                extra_cols: &self.active_extra_cols,
+                rows_lam: &self.active_rows_lam,
+                lam_inv_norm: &self.active_lam_inv_norm,
+                lam_max_inv_norm: self.active_lam_max_inv_norm,
+                zero_cost_prefix: self.zero_cost_prefix,
+                unit_row: self.unit_row,
+            })
+        } else {
+            None
+        };
+
         let rem = config.max_iterations.saturating_sub(total_iters);
         let (p2_status, _p2_iters) = run_revised_simplex_core(
             p,
             q_struct,
             &a_cols[..p * q_struct],
             a_rows_struct,
+            override_col,
             b,
             c,
             &mut self.basis,
@@ -1146,12 +1610,17 @@ impl StandardSimplexWorkspace {
             config,
             rem,
             &mut self.scratch,
+            active_opt,
+            None,
+            self.zero_cost_prefix,
+            self.unit_row,
+            self.lam_max_inv_norm,
             None,
         )?;
 
         Ok(match p2_status {
             KernelStatus::Optimal => {
-                self.verify_current_solution(&a_cols[..p * q_struct], b, c, config)
+                self.verify_current_solution(&a_cols[..p * q_struct], override_col, b, c, config)
             }
             KernelStatus::Unbounded => FastLpOutcome {
                 status: LpStatus::Unbounded,
@@ -1169,6 +1638,16 @@ impl StandardSimplexWorkspace {
     }
 }
 
+struct ActiveCacheView<'a> {
+    lam_cols: &'a [usize],
+    extra_cols: &'a [usize],
+    rows_lam: &'a [f64],
+    lam_inv_norm: &'a [f64],
+    lam_max_inv_norm: f64,
+    zero_cost_prefix: usize,
+    unit_row: Option<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KernelStatus {
     Optimal,
@@ -1180,6 +1659,11 @@ enum KernelStatus {
 struct SimplexScratch {
     lu: LuFactorization,
     b_mat: Vec<f64>,
+    /// Explicit row-major basis inverse $B^{-1}$ (`p * p`) for fast Sherman-Morrison rank-1 updates (`p <= 32`).
+    inv_b: Vec<f64>,
+    inv_e: Vec<f64>,
+    inv_col: Vec<f64>,
+    pi_check: Vec<f64>,
     c_b: Vec<f64>,
     pi: Vec<f64>,
     btran_work: Vec<f64>,
@@ -1197,6 +1681,10 @@ impl SimplexScratch {
         Self {
             lu: LuFactorization::empty_with_capacity(p),
             b_mat: vec![0.0; p * p],
+            inv_b: vec![0.0; p * p],
+            inv_e: vec![0.0; p],
+            inv_col: vec![0.0; p],
+            pi_check: vec![0.0; p],
             c_b: vec![0.0; p],
             pi: vec![0.0; p],
             btran_work: vec![0.0; p],
@@ -1213,6 +1701,21 @@ impl SimplexScratch {
         self.eta_rows.clear();
         self.eta_cols.clear();
     }
+}
+
+#[inline(always)]
+fn get_col<'a>(
+    col_idx: usize,
+    p: usize,
+    a_cols: &'a [f64],
+    override_col: Option<(usize, &'a [f64])>,
+) -> &'a [f64] {
+    if let Some((ov_idx, ov_slice)) = override_col {
+        if col_idx == ov_idx {
+            return ov_slice;
+        }
+    }
+    &a_cols[col_idx * p..(col_idx + 1) * p]
 }
 
 fn empty_status_solution(
@@ -1318,17 +1821,234 @@ fn ruiz_equilibrate(
 fn factorize_basis_into(
     p: usize,
     a_cols: &[f64],
+    override_col: Option<(usize, &[f64])>,
     basis: &[usize],
     b_mat: &mut [f64],
     lu: &mut LuFactorization,
 ) -> Result<()> {
     for (k, &col_idx) in basis.iter().enumerate().take(p) {
-        let col = &a_cols[col_idx * p..(col_idx + 1) * p];
+        let col = get_col(col_idx, p, a_cols, override_col);
         for r in 0..p {
             b_mat[r * p + k] = col[r];
         }
     }
     lu.factorize_slice_into(p, b_mat)
+}
+
+/// Builds the explicit row-major inverse $B^{-1}$ directly from the current LU factor
+/// inside `ws` with zero heap allocations.
+fn rebuild_inv_b_from_lu(p: usize, ws: &mut SimplexScratch) -> Result<()> {
+    ws.inv_e.fill(0.0);
+    for j in 0..p {
+        ws.inv_e[j] = 1.0;
+        ws.lu.solve_into(&ws.inv_e, &mut ws.inv_col)?;
+        ws.inv_e[j] = 0.0;
+        for i in 0..p {
+            ws.inv_b[i * p + j] = ws.inv_col[i];
+        }
+    }
+    Ok(())
+}
+
+/// Computes $d = B^{-1} a_{\text{enter}}$ for row-major $B^{-1}$ (`p x p`).
+#[inline]
+fn ftran_from_inv_b(p: usize, inv_b: &[f64], col: &[f64], d: &mut [f64]) {
+    match p {
+        6 => {
+            let [a0, a1, a2, a3, a4, a5] = [col[0], col[1], col[2], col[3], col[4], col[5]];
+            for i in 0..6 {
+                let r = &inv_b[i * 6..i * 6 + 6];
+                d[i] =
+                    ((r[0] * a0 + r[1] * a1) + (r[2] * a2 + r[3] * a3)) + (r[4] * a4 + r[5] * a5);
+            }
+        }
+        7 => {
+            let [a0, a1, a2, a3, a4, a5, a6] =
+                [col[0], col[1], col[2], col[3], col[4], col[5], col[6]];
+            for i in 0..7 {
+                let r = &inv_b[i * 7..i * 7 + 7];
+                d[i] = ((r[0] * a0 + r[1] * a1) + (r[2] * a2 + r[3] * a3))
+                    + ((r[4] * a4 + r[5] * a5) + r[6] * a6);
+            }
+        }
+        8 => {
+            let [a0, a1, a2, a3, a4, a5, a6, a7] = [
+                col[0], col[1], col[2], col[3], col[4], col[5], col[6], col[7],
+            ];
+            for i in 0..8 {
+                let r = &inv_b[i * 8..i * 8 + 8];
+                d[i] = ((r[0] * a0 + r[1] * a1) + (r[2] * a2 + r[3] * a3))
+                    + ((r[4] * a4 + r[5] * a5) + (r[6] * a6 + r[7] * a7));
+            }
+        }
+        _ => {
+            for (i, slot) in d.iter_mut().enumerate().take(p) {
+                *slot = dot_fast4(&inv_b[i * p..(i + 1) * p], col);
+            }
+        }
+    }
+}
+
+/// Computes $\pi = (c_B^\top B^{-1})^\top$ with zero-skipping so single-nonzero DEA cost
+/// vectors execute as a single contiguous row copy/negation.
+#[inline]
+fn btran_from_inv_b(p: usize, inv_b: &[f64], basis: &[usize], c: &[f64], pi: &mut [f64]) {
+    let mut initialized = false;
+    for (k, &col_idx) in basis.iter().enumerate().take(p) {
+        let ck = c[col_idx];
+        if ck == 0.0 {
+            continue;
+        }
+        let row = &inv_b[k * p..(k + 1) * p];
+        if !initialized {
+            if ck == 1.0 {
+                pi[..p].copy_from_slice(row);
+            } else if ck == -1.0 {
+                for (dst, &src) in pi[..p].iter_mut().zip(row.iter()) {
+                    *dst = -src;
+                }
+            } else {
+                for (dst, &src) in pi[..p].iter_mut().zip(row.iter()) {
+                    *dst = ck * src;
+                }
+            }
+            initialized = true;
+        } else if ck == 1.0 {
+            for (dst, &src) in pi[..p].iter_mut().zip(row.iter()) {
+                *dst += src;
+            }
+        } else if ck == -1.0 {
+            for (dst, &src) in pi[..p].iter_mut().zip(row.iter()) {
+                *dst -= src;
+            }
+        } else {
+            axpy_pos_fast4(ck, row, &mut pi[..p]);
+        }
+    }
+    if !initialized {
+        pi[..p].fill(0.0);
+    }
+}
+
+/// Applies Sherman-Morrison rank-1 inverse update to row-major $B^{-1}$ after pivoting
+/// column `enter` into basis position `leave_row`.
+#[inline]
+fn sherman_morrison_update_inv_b(p: usize, inv_b: &mut [f64], d: &[f64], leave_row: usize) {
+    let inv_piv = 1.0 / d[leave_row];
+    let r_off = leave_row * p;
+    for v in &mut inv_b[r_off..r_off + p] {
+        *v *= inv_piv;
+    }
+    let (upper, lower) = inv_b.split_at_mut(r_off);
+    let (row_r, below) = lower.split_at_mut(p);
+    match p {
+        6 => {
+            let [r0, r1, r2, r3, r4, r5] =
+                [row_r[0], row_r[1], row_r[2], row_r[3], row_r[4], row_r[5]];
+            for i in 0..leave_row {
+                let di = d[i];
+                if di != 0.0 {
+                    let row = &mut upper[i * 6..i * 6 + 6];
+                    row[0] -= di * r0;
+                    row[1] -= di * r1;
+                    row[2] -= di * r2;
+                    row[3] -= di * r3;
+                    row[4] -= di * r4;
+                    row[5] -= di * r5;
+                }
+            }
+            for (i, &di) in d.iter().enumerate().take(6).skip(leave_row + 1) {
+                if di != 0.0 {
+                    let bi = (i - leave_row - 1) * 6;
+                    let row = &mut below[bi..bi + 6];
+                    row[0] -= di * r0;
+                    row[1] -= di * r1;
+                    row[2] -= di * r2;
+                    row[3] -= di * r3;
+                    row[4] -= di * r4;
+                    row[5] -= di * r5;
+                }
+            }
+        }
+        7 => {
+            let [r0, r1, r2, r3, r4, r5, r6] = [
+                row_r[0], row_r[1], row_r[2], row_r[3], row_r[4], row_r[5], row_r[6],
+            ];
+            for i in 0..leave_row {
+                let di = d[i];
+                if di != 0.0 {
+                    let row = &mut upper[i * 7..i * 7 + 7];
+                    row[0] -= di * r0;
+                    row[1] -= di * r1;
+                    row[2] -= di * r2;
+                    row[3] -= di * r3;
+                    row[4] -= di * r4;
+                    row[5] -= di * r5;
+                    row[6] -= di * r6;
+                }
+            }
+            for (i, &di) in d.iter().enumerate().take(7).skip(leave_row + 1) {
+                if di != 0.0 {
+                    let bi = (i - leave_row - 1) * 7;
+                    let row = &mut below[bi..bi + 7];
+                    row[0] -= di * r0;
+                    row[1] -= di * r1;
+                    row[2] -= di * r2;
+                    row[3] -= di * r3;
+                    row[4] -= di * r4;
+                    row[5] -= di * r5;
+                    row[6] -= di * r6;
+                }
+            }
+        }
+        8 => {
+            let [r0, r1, r2, r3, r4, r5, r6, r7] = [
+                row_r[0], row_r[1], row_r[2], row_r[3], row_r[4], row_r[5], row_r[6], row_r[7],
+            ];
+            for i in 0..leave_row {
+                let di = d[i];
+                if di != 0.0 {
+                    let row = &mut upper[i * 8..i * 8 + 8];
+                    row[0] -= di * r0;
+                    row[1] -= di * r1;
+                    row[2] -= di * r2;
+                    row[3] -= di * r3;
+                    row[4] -= di * r4;
+                    row[5] -= di * r5;
+                    row[6] -= di * r6;
+                    row[7] -= di * r7;
+                }
+            }
+            for (i, &di) in d.iter().enumerate().take(8).skip(leave_row + 1) {
+                if di != 0.0 {
+                    let bi = (i - leave_row - 1) * 8;
+                    let row = &mut below[bi..bi + 8];
+                    row[0] -= di * r0;
+                    row[1] -= di * r1;
+                    row[2] -= di * r2;
+                    row[3] -= di * r3;
+                    row[4] -= di * r4;
+                    row[5] -= di * r5;
+                    row[6] -= di * r6;
+                    row[7] -= di * r7;
+                }
+            }
+        }
+        _ => {
+            for i in 0..leave_row {
+                let di = d[i];
+                if di != 0.0 {
+                    axpy_neg_fast4(di, row_r, &mut upper[i * p..(i + 1) * p]);
+                }
+            }
+            for (i, &di) in d.iter().enumerate().take(p).skip(leave_row + 1) {
+                if di != 0.0 {
+                    let bi = (i - leave_row - 1) * p;
+                    axpy_neg_fast4(di, row_r, &mut below[bi..bi + p]);
+                }
+            }
+        }
+    }
 }
 
 fn apply_ftran(
@@ -1400,7 +2120,8 @@ fn run_revised_simplex(
     ws: &mut SimplexScratch,
 ) -> Result<(KernelStatus, usize)> {
     run_revised_simplex_core(
-        p, q, a_cols, None, b, c, basis, is_basic, config, max_iters, ws, None,
+        p, q, a_cols, None, None, b, c, basis, is_basic, config, max_iters, ws, None, None, 0,
+        None, 1.0, None,
     )
 }
 
@@ -1410,6 +2131,7 @@ fn run_revised_simplex_core(
     q: usize,
     a_cols: &[f64],
     a_rows: Option<&[f64]>,
+    override_col: Option<(usize, &[f64])>,
     b: &[f64],
     c: &[f64],
     basis: &mut [usize],
@@ -1417,63 +2139,115 @@ fn run_revised_simplex_core(
     config: &SimplexConfig,
     max_iters: usize,
     ws: &mut SimplexScratch,
-    mut active: Option<(&mut Vec<usize>, &mut [bool])>,
+    active: Option<ActiveCacheView<'_>>,
+    col_inv_norm: Option<&[f64]>,
+    zero_cost_prefix: usize,
+    unit_row: Option<usize>,
+    lam_max_inv_norm: f64,
+    analytic_basis: Option<DeaAnalyticBasis>,
 ) -> Result<(KernelStatus, usize)> {
     ws.clear_etas();
-    if factorize_basis_into(p, a_cols, basis, &mut ws.b_mat, &mut ws.lu).is_err() {
-        return Ok((KernelStatus::NumericalFailure, 0));
-    }
-    if ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err() {
-        return Ok((KernelStatus::NumericalFailure, 0));
-    }
+    let use_explicit_inv = p <= 32;
+    let mut inv_updates = 0usize;
 
     let b_inf = vec_inf_norm(&b[..p]);
     let feas_tol = config.feasibility_tol * (1.0 + b_inf);
     let neg_clamp = -100.0 * feas_tol;
-    for v in ws.x_b.iter_mut() {
-        if *v < 0.0 && *v >= neg_clamp {
-            *v = 0.0;
-        } else if *v < neg_clamp {
+
+    let analytic_ok = if use_explicit_inv {
+        if let (Some(spec), Some((_, rad_col))) = (analytic_basis, override_col) {
+            init_dea_basis_inv_and_xb(
+                spec,
+                p,
+                a_cols,
+                rad_col,
+                &b[..p],
+                &mut ws.inv_b,
+                &mut ws.x_b,
+            )
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !analytic_ok {
+        if factorize_basis_into(p, a_cols, override_col, basis, &mut ws.b_mat, &mut ws.lu).is_err()
+        {
             return Ok((KernelStatus::NumericalFailure, 0));
+        }
+        if ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err() {
+            return Ok((KernelStatus::NumericalFailure, 0));
+        }
+        // Check primal feasibility BEFORE rebuilding explicit B^-1 (skips wasted p x p solves
+        // when a warm-start basis is infeasible in a perturbed bootstrap pseudo-dataset).
+        for v in ws.x_b.iter_mut() {
+            if *v < 0.0 && *v >= neg_clamp {
+                *v = 0.0;
+            } else if *v < neg_clamp {
+                return Ok((KernelStatus::NumericalFailure, 0));
+            }
+        }
+        if use_explicit_inv && rebuild_inv_b_from_lu(p, ws).is_err() {
+            return Ok((KernelStatus::NumericalFailure, 0));
+        }
+    } else {
+        for v in ws.x_b.iter_mut() {
+            if *v < 0.0 && *v >= neg_clamp {
+                *v = 0.0;
+            } else if *v < neg_clamp {
+                return Ok((KernelStatus::NumericalFailure, 0));
+            }
         }
     }
 
     let c_inf = vec_inf_norm(&c[..q]);
-    let use_direct_lu = p <= 32;
     let refactor_freq = config.refactor_frequency.max(1);
     let mut stall_count = 0usize;
     let mut iters = 0usize;
 
     loop {
         // 1. BTRAN: solve B^T pi = c_B.
-        for k in 0..p {
-            ws.c_b[k] = c[basis[k]];
-        }
-        if apply_btran(
-            p,
-            &ws.lu,
-            &ws.eta_rows,
-            &ws.eta_cols,
-            &ws.c_b,
-            &mut ws.btran_w,
-            &mut ws.btran_work,
-            &mut ws.pi,
-        )
-        .is_err()
-        {
-            if !ws.eta_rows.is_empty() {
-                ws.clear_etas();
-                if factorize_basis_into(p, a_cols, basis, &mut ws.b_mat, &mut ws.lu).is_err()
-                    || ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err()
-                    || ws
-                        .lu
-                        .solve_transpose_into(&ws.c_b, &mut ws.btran_work, &mut ws.pi)
-                        .is_err()
-                {
+        if use_explicit_inv {
+            btran_from_inv_b(p, &ws.inv_b, basis, c, &mut ws.pi);
+        } else {
+            for k in 0..p {
+                ws.c_b[k] = c[basis[k]];
+            }
+            if apply_btran(
+                p,
+                &ws.lu,
+                &ws.eta_rows,
+                &ws.eta_cols,
+                &ws.c_b,
+                &mut ws.btran_w,
+                &mut ws.btran_work,
+                &mut ws.pi,
+            )
+            .is_err()
+            {
+                if !ws.eta_rows.is_empty() {
+                    ws.clear_etas();
+                    if factorize_basis_into(
+                        p,
+                        a_cols,
+                        override_col,
+                        basis,
+                        &mut ws.b_mat,
+                        &mut ws.lu,
+                    )
+                    .is_err()
+                        || ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err()
+                        || ws
+                            .lu
+                            .solve_transpose_into(&ws.c_b, &mut ws.btran_work, &mut ws.pi)
+                            .is_err()
+                    {
+                        return Ok((KernelStatus::NumericalFailure, iters));
+                    }
+                } else {
                     return Ok((KernelStatus::NumericalFailure, iters));
                 }
-            } else {
-                return Ok((KernelStatus::NumericalFailure, iters));
             }
         }
 
@@ -1484,78 +2258,163 @@ fn run_revised_simplex_core(
         let use_bland = stall_count >= config.stall_limit;
 
         let mut enter_col: Option<usize> = None;
-        let mut best_rc = -opt_tol;
 
         if use_bland {
-            for j in 0..q {
-                if is_basic[j] {
-                    continue;
-                }
-                let col = &a_cols[j * p..(j + 1) * p];
-                let rc = c[j] - dot_fast4(pi_slice, col);
-                if rc < -opt_tol {
-                    enter_col = Some(j);
-                    break;
+            if let Some(rows) = a_rows {
+                enter_col = price_bland_fast_rows(
+                    p,
+                    q,
+                    rows,
+                    c,
+                    pi_slice,
+                    is_basic,
+                    opt_tol,
+                    override_col,
+                    zero_cost_prefix,
+                    unit_row,
+                );
+            } else {
+                for j in 0..q {
+                    if is_basic[j] {
+                        continue;
+                    }
+                    let col = get_col(j, p, a_cols, override_col);
+                    let rc = c[j] - dot_fast4(pi_slice, col);
+                    if rc < -opt_tol {
+                        enter_col = Some(j);
+                        break;
+                    }
                 }
             }
         } else {
-            // Level-1 exact candidate-list pricing (when active list is populated).
-            if let Some((ref active_cols, _)) = active {
-                if !active_cols.is_empty() {
-                    price_dantzig_active(
-                        p,
-                        a_cols,
-                        c,
-                        pi_slice,
-                        is_basic,
-                        active_cols,
-                        &mut best_rc,
-                        &mut enter_col,
-                    );
-                }
+            let mut best_score = 0.0_f64;
+            // Level-1 exact L1-resident SIMD candidate-list pricing.
+            if let Some(ref act) = active {
+                price_active_rows_simd(
+                    p,
+                    act,
+                    a_cols,
+                    override_col,
+                    c,
+                    pi_slice,
+                    is_basic,
+                    opt_tol,
+                    col_inv_norm,
+                    &mut best_score,
+                    &mut enter_col,
+                );
             }
 
             // Level-2 full pricing pass (always required before optimality is declared).
             if enter_col.is_none() {
                 if let Some(rows) = a_rows {
-                    price_dantzig_fast_rows(
-                        p,
-                        q,
-                        rows,
-                        c,
-                        pi_slice,
-                        is_basic,
-                        &mut best_rc,
-                        &mut enter_col,
-                    );
+                    if let Some(norms) = col_inv_norm {
+                        price_rows_normalized(
+                            p,
+                            q,
+                            rows,
+                            c,
+                            norms,
+                            pi_slice,
+                            is_basic,
+                            opt_tol,
+                            override_col,
+                            zero_cost_prefix,
+                            unit_row,
+                            lam_max_inv_norm,
+                            &mut best_score,
+                            &mut enter_col,
+                        );
+                    } else {
+                        let mut best_rc = -opt_tol;
+                        price_dantzig_fast_rows(
+                            p,
+                            q,
+                            rows,
+                            c,
+                            pi_slice,
+                            is_basic,
+                            override_col,
+                            zero_cost_prefix,
+                            unit_row,
+                            &mut best_rc,
+                            &mut enter_col,
+                        );
+                    }
                 } else {
+                    let mut best_rc = -opt_tol;
                     price_dantzig_fast(
                         p,
                         q,
                         a_cols,
+                        override_col,
                         c,
                         pi_slice,
                         is_basic,
                         &mut best_rc,
                         &mut enter_col,
                     );
-                }
-                if let (Some(j_new), Some((ref mut active_cols, ref mut in_active))) =
-                    (enter_col, active.as_mut())
-                {
-                    if j_new < in_active.len() && !in_active[j_new] {
-                        in_active[j_new] = true;
-                        active_cols.push(j_new);
-                    }
                 }
             }
         }
 
         let Some(enter_j) = enter_col else {
+            if use_explicit_inv {
+                if inv_updates > 0 {
+                    // Fresh LU verification of x_b and pi after rank-1 updates.
+                    if factorize_basis_into(
+                        p,
+                        a_cols,
+                        override_col,
+                        basis,
+                        &mut ws.b_mat,
+                        &mut ws.lu,
+                    )
+                    .is_err()
+                        || ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err()
+                    {
+                        return Ok((KernelStatus::NumericalFailure, iters));
+                    }
+                    for v in ws.x_b.iter_mut() {
+                        if *v < 0.0 && *v >= neg_clamp {
+                            *v = 0.0;
+                        } else if *v < neg_clamp {
+                            return Ok((KernelStatus::NumericalFailure, iters));
+                        }
+                    }
+                    for k in 0..p {
+                        ws.c_b[k] = c[basis[k]];
+                    }
+                    if ws
+                        .lu
+                        .solve_transpose_into(&ws.c_b, &mut ws.btran_work, &mut ws.pi_check)
+                        .is_err()
+                    {
+                        return Ok((KernelStatus::NumericalFailure, iters));
+                    }
+                    let mut pi_drift = 0.0_f64;
+                    for r in 0..p {
+                        let d = (ws.pi_check[r] - ws.pi[r]).abs();
+                        if d > pi_drift {
+                            pi_drift = d;
+                        }
+                    }
+                    ws.pi.copy_from_slice(&ws.pi_check);
+                    inv_updates = 0;
+                    if pi_drift > 1e-12 * (1.0 + pi_inf) {
+                        if rebuild_inv_b_from_lu(p, ws).is_err() {
+                            return Ok((KernelStatus::NumericalFailure, iters));
+                        }
+                        continue;
+                    }
+                }
+                return Ok((KernelStatus::Optimal, iters));
+            }
             // If we used PFI eta updates, do one fresh refactorization check before claiming optimal.
             if !ws.eta_rows.is_empty() {
                 ws.clear_etas();
-                if factorize_basis_into(p, a_cols, basis, &mut ws.b_mat, &mut ws.lu).is_err()
+                if factorize_basis_into(p, a_cols, override_col, basis, &mut ws.b_mat, &mut ws.lu)
+                    .is_err()
                     || ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err()
                 {
                     return Ok((KernelStatus::NumericalFailure, iters));
@@ -1570,8 +2429,11 @@ fn run_revised_simplex_core(
         }
 
         // 3. FTRAN: solve B d = a_enter.
-        let col_enter = &a_cols[enter_j * p..(enter_j + 1) * p];
-        if apply_ftran(p, &ws.lu, &ws.eta_rows, &ws.eta_cols, col_enter, &mut ws.d).is_err() {
+        let col_enter = get_col(enter_j, p, a_cols, override_col);
+        if use_explicit_inv {
+            ftran_from_inv_b(p, &ws.inv_b, col_enter, &mut ws.d);
+        } else if apply_ftran(p, &ws.lu, &ws.eta_rows, &ws.eta_cols, col_enter, &mut ws.d).is_err()
+        {
             return Ok((KernelStatus::NumericalFailure, iters));
         }
 
@@ -1583,10 +2445,22 @@ fn run_revised_simplex_core(
             }
         }
         if d_max <= config.pivot_tol {
-            // Verify with fresh LU if eta-file is non-empty before declaring unbounded.
+            // Verify with fresh LU before declaring unbounded.
+            if use_explicit_inv && inv_updates > 0 {
+                inv_updates = 0;
+                if factorize_basis_into(p, a_cols, override_col, basis, &mut ws.b_mat, &mut ws.lu)
+                    .is_err()
+                    || ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err()
+                    || rebuild_inv_b_from_lu(p, ws).is_err()
+                {
+                    return Ok((KernelStatus::NumericalFailure, iters));
+                }
+                continue;
+            }
             if !ws.eta_rows.is_empty() {
                 ws.clear_etas();
-                if factorize_basis_into(p, a_cols, basis, &mut ws.b_mat, &mut ws.lu).is_err()
+                if factorize_basis_into(p, a_cols, override_col, basis, &mut ws.b_mat, &mut ws.lu)
+                    .is_err()
                     || ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err()
                 {
                     return Ok((KernelStatus::NumericalFailure, iters));
@@ -1621,6 +2495,45 @@ fn run_revised_simplex_core(
                 }
             }
             chosen
+        } else if use_explicit_inv {
+            // Single-pass Harris (1973) two-pass ratio test caching x_b[k]/d[k] on the stack
+            // to eliminate redundant f64 divisions per simplex pivot (p <= 32).
+            let mut ratios = [0.0_f64; 32];
+            let mut theta_max = f64::INFINITY;
+            for k in 0..p {
+                let dk = ws.d[k];
+                if dk > config.pivot_tol {
+                    let xk = ws.x_b[k].max(0.0);
+                    ratios[k] = xk / dk;
+                    let relaxed = (xk + feas_tol) / dk;
+                    if relaxed < theta_max {
+                        theta_max = relaxed;
+                    }
+                }
+            }
+            let mut chosen: Option<usize> = None;
+            let mut best_piv = 0.0_f64;
+            for k in 0..p {
+                let dk = ws.d[k];
+                if dk > config.pivot_tol && ratios[k] <= theta_max && dk > best_piv {
+                    best_piv = dk;
+                    chosen = Some(k);
+                }
+            }
+            match chosen {
+                Some(k) => k,
+                None => {
+                    let mut best_k = 0usize;
+                    let mut best_ratio = f64::INFINITY;
+                    for k in 0..p {
+                        if ws.d[k] > config.pivot_tol && ratios[k] < best_ratio {
+                            best_ratio = ratios[k];
+                            best_k = k;
+                        }
+                    }
+                    best_k
+                }
+            }
         } else {
             // Harris (1973) two-pass ratio test (scale-consistent feasibility tolerance).
             let mut theta_max = f64::INFINITY;
@@ -1666,7 +2579,8 @@ fn run_revised_simplex_core(
         };
 
         // 5. Basis update.
-        let step = (ws.x_b[leave_row] / ws.d[leave_row]).max(0.0);
+        let piv = ws.d[leave_row];
+        let step = (ws.x_b[leave_row] / piv).max(0.0);
         let leaving_var = basis[leave_row];
         is_basic[leaving_var] = false;
         is_basic[enter_j] = true;
@@ -1679,9 +2593,41 @@ fn run_revised_simplex_core(
             stall_count = 0;
         }
 
-        if use_direct_lu || ws.eta_rows.len() + 1 >= refactor_freq {
+        if use_explicit_inv {
+            let can_rank1 = inv_updates + 1 < refactor_freq
+                && piv > 1e-4 * d_max
+                && piv > config.pivot_tol * 1e3;
+            if can_rank1 {
+                sherman_morrison_update_inv_b(p, &mut ws.inv_b, &ws.d, leave_row);
+                for k in 0..p {
+                    if k == leave_row {
+                        ws.x_b[k] = step;
+                    } else {
+                        ws.x_b[k] = (ws.x_b[k] - step * ws.d[k]).max(0.0);
+                    }
+                }
+                inv_updates += 1;
+            } else {
+                inv_updates = 0;
+                if factorize_basis_into(p, a_cols, override_col, basis, &mut ws.b_mat, &mut ws.lu)
+                    .is_err()
+                    || ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err()
+                    || rebuild_inv_b_from_lu(p, ws).is_err()
+                {
+                    return Ok((KernelStatus::NumericalFailure, iters));
+                }
+                for v in ws.x_b.iter_mut() {
+                    if *v < 0.0 && *v >= neg_clamp {
+                        *v = 0.0;
+                    } else if *v < neg_clamp {
+                        return Ok((KernelStatus::NumericalFailure, iters));
+                    }
+                }
+            }
+        } else if ws.eta_rows.len() + 1 >= refactor_freq {
             ws.clear_etas();
-            if factorize_basis_into(p, a_cols, basis, &mut ws.b_mat, &mut ws.lu).is_err()
+            if factorize_basis_into(p, a_cols, override_col, basis, &mut ws.b_mat, &mut ws.lu)
+                .is_err()
                 || ws.lu.solve_into(&b[..p], &mut ws.x_b).is_err()
             {
                 return Ok((KernelStatus::NumericalFailure, iters));
@@ -1707,79 +2653,512 @@ fn run_revised_simplex_core(
     }
 }
 
-/// Level-1 active-column candidate pricing over column-major `a_cols`.
+/// Exact row-major Bland pricing over `a_rows` (`p x q`) returning the smallest non-basic
+/// index with reduced cost `< -opt_tol` (folding `unit_row` and skipping `c[]` on `0..n_lam`).
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn price_dantzig_active(
+fn price_bland_fast_rows(
     p: usize,
-    a_cols: &[f64],
+    q: usize,
+    a_rows: &[f64],
     c: &[f64],
     pi: &[f64],
     is_basic: &[bool],
-    active_cols: &[usize],
-    best_rc: &mut f64,
-    enter_col: &mut Option<usize>,
-) {
-    let mut best = *best_rc;
-    let mut best_j = *enter_col;
+    opt_tol: f64,
+    override_col: Option<(usize, &[f64])>,
+    zero_cost_prefix: usize,
+    unit_row: Option<usize>,
+) -> Option<usize> {
+    let ov_idx = override_col.map(|(i, _)| i).unwrap_or(usize::MAX);
+    let n_lam = zero_cost_prefix.min(q);
+    let fold_unit = n_lam > 0 && unit_row == Some(p - 1);
+    let p_scan = if fold_unit { p - 1 } else { p };
+    let pi_rts = if fold_unit { pi[p - 1] } else { 0.0 };
+    let thresh = opt_tol - pi_rts;
+    let n4 = (n_lam / 4) * 4;
 
-    match p {
-        6 => {
-            let [p0, p1, p2, p3, p4, p5] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5]];
-            for &j in active_cols {
-                let col = &a_cols[j * 6..j * 6 + 6];
-                let dot = ((p0 * col[0] + p1 * col[1]) + (p2 * col[2] + p3 * col[3]))
-                    + p4 * col[4]
-                    + p5 * col[5];
-                let rc = c[j] - dot;
-                if rc < best && !is_basic[j] {
-                    best = rc;
-                    best_j = Some(j);
+    if n_lam > 0 {
+        match p_scan {
+            6 => {
+                let [p0, p1, p2, p3, p4, p5] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5]];
+                let r0 = &a_rows[0..n_lam];
+                let r1 = &a_rows[q..q + n_lam];
+                let r2 = &a_rows[2 * q..2 * q + n_lam];
+                let r3 = &a_rows[3 * q..3 * q + n_lam];
+                let r4 = &a_rows[4 * q..4 * q + n_lam];
+                let r5 = &a_rows[5 * q..5 * q + n_lam];
+                let mut j = 0usize;
+                while j < n4 {
+                    let mut d = [0.0_f64; 4];
+                    for (lane, slot) in d.iter_mut().enumerate() {
+                        let l = j + lane;
+                        *slot = ((p0 * r0[l] + p1 * r1[l]) + (p2 * r2[l] + p3 * r3[l]))
+                            + (p4 * r4[l] + p5 * r5[l]);
+                    }
+                    if d[0].max(d[1]).max(d[2].max(d[3])) > thresh {
+                        for (lane, &dl) in d.iter().enumerate() {
+                            let col = j + lane;
+                            if dl > thresh && !is_basic[col] && col != ov_idx {
+                                return Some(col);
+                            }
+                        }
+                    }
+                    j += 4;
+                }
+                for col in n4..n_lam {
+                    let dl = ((p0 * r0[col] + p1 * r1[col]) + (p2 * r2[col] + p3 * r3[col]))
+                        + (p4 * r4[col] + p5 * r5[col]);
+                    if dl > thresh && !is_basic[col] && col != ov_idx {
+                        return Some(col);
+                    }
                 }
             }
-        }
-        7 => {
-            let [p0, p1, p2, p3, p4, p5, p6] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5], pi[6]];
-            for &j in active_cols {
-                let col = &a_cols[j * 7..j * 7 + 7];
-                let dot = ((p0 * col[0] + p1 * col[1]) + (p2 * col[2] + p3 * col[3]))
-                    + p4 * col[4]
-                    + p5 * col[5]
-                    + p6 * col[6];
-                let rc = c[j] - dot;
-                if rc < best && !is_basic[j] {
-                    best = rc;
-                    best_j = Some(j);
+            _ => {
+                let mut j = 0usize;
+                while j < n4 {
+                    let mut d = [0.0_f64; 4];
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            let row = &a_rows[r * q + j..r * q + j + 4];
+                            d[0] += pr * row[0];
+                            d[1] += pr * row[1];
+                            d[2] += pr * row[2];
+                            d[3] += pr * row[3];
+                        }
+                    }
+                    if d[0].max(d[1]).max(d[2].max(d[3])) > thresh {
+                        for (lane, &dl) in d.iter().enumerate() {
+                            let col = j + lane;
+                            if dl > thresh && !is_basic[col] && col != ov_idx {
+                                return Some(col);
+                            }
+                        }
+                    }
+                    j += 4;
                 }
-            }
-        }
-        8 => {
-            let [p0, p1, p2, p3, p4, p5, p6, p7] =
-                [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5], pi[6], pi[7]];
-            for &j in active_cols {
-                let col = &a_cols[j * 8..j * 8 + 8];
-                let dot = ((p0 * col[0] + p1 * col[1]) + (p2 * col[2] + p3 * col[3]))
-                    + ((p4 * col[4] + p5 * col[5]) + (p6 * col[6] + p7 * col[7]));
-                let rc = c[j] - dot;
-                if rc < best && !is_basic[j] {
-                    best = rc;
-                    best_j = Some(j);
-                }
-            }
-        }
-        _ => {
-            for &j in active_cols {
-                let col = &a_cols[j * p..(j + 1) * p];
-                let rc = c[j] - dot_fast4(pi, col);
-                if rc < best && !is_basic[j] {
-                    best = rc;
-                    best_j = Some(j);
+                for col in n4..n_lam {
+                    let mut dl = 0.0_f64;
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            dl += pr * a_rows[r * q + col];
+                        }
+                    }
+                    if dl > thresh && !is_basic[col] && col != ov_idx {
+                        return Some(col);
+                    }
                 }
             }
         }
     }
 
-    *best_rc = best;
+    let neg_tol = -opt_tol;
+    for col in n_lam..q {
+        if is_basic[col] {
+            continue;
+        }
+        let d = if let Some((ov_j, ov_col)) = override_col {
+            if col == ov_j {
+                dot_fast4(pi, ov_col)
+            } else {
+                let mut acc = 0.0_f64;
+                for (r, &pr) in pi.iter().enumerate().take(p) {
+                    if pr != 0.0 {
+                        acc += pr * a_rows[r * q + col];
+                    }
+                }
+                acc
+            }
+        } else {
+            let mut acc = 0.0_f64;
+            for (r, &pr) in pi.iter().enumerate().take(p) {
+                if pr != 0.0 {
+                    acc += pr * a_rows[r * q + col];
+                }
+            }
+            acc
+        };
+        if c[col] - d < neg_tol {
+            return Some(col);
+        }
+    }
+    None
+}
+
+/// Level-1 L1-resident 8-wide branchless-max-gated SIMD pricing over packed row-major active
+/// lambda columns (`zero_cost_prefix`), folding `unit_row` into the gate and eliminating `c[]` loads.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn price_active_rows_simd(
+    p: usize,
+    act: &ActiveCacheView<'_>,
+    a_cols: &[f64],
+    override_col: Option<(usize, &[f64])>,
+    c: &[f64],
+    pi: &[f64],
+    is_basic: &[bool],
+    opt_tol: f64,
+    col_inv_norm: Option<&[f64]>,
+    best_score: &mut f64,
+    enter_col: &mut Option<usize>,
+) {
+    let k_lam = act.lam_cols.len();
+    let k8 = (k_lam / 8) * 8;
+    let a_rows = act.rows_lam;
+    let inv_n = act.lam_inv_norm;
+    let normalized = col_inv_norm.is_some();
+    let fold_unit = act.zero_cost_prefix > 0 && act.unit_row == Some(p - 1);
+    let p_scan = if fold_unit { p - 1 } else { p };
+    let pi_rts = if fold_unit { pi[p - 1] } else { 0.0 };
+    let max_inv = act.lam_max_inv_norm.max(1e-12);
+    let inv_max_inv = 1.0 / max_inv;
+    let mut best = *best_score;
+    let mut best_j = *enter_col;
+    let mut gate = if !normalized {
+        (-best).max(opt_tol) - pi_rts
+    } else if best < 0.0 {
+        opt_tol.max((-best) * inv_max_inv * (1.0 - 1e-12)) - pi_rts
+    } else {
+        opt_tol - pi_rts
+    };
+    let thresh_min = opt_tol - pi_rts;
+
+    macro_rules! check_lam_hit {
+        ($l:expr, $dl:expr) => {
+            if $dl > gate && $dl > thresh_min {
+                let col = act.lam_cols[$l];
+                if !is_basic[col] {
+                    if normalized {
+                        let sc = -($dl + pi_rts) * inv_n[$l];
+                        if sc < best {
+                            best = sc;
+                            best_j = Some(col);
+                            gate = opt_tol.max((-best) * inv_max_inv * (1.0 - 1e-12)) - pi_rts;
+                        }
+                    } else {
+                        let sc = -($dl + pi_rts);
+                        if sc < best {
+                            best = sc;
+                            best_j = Some(col);
+                            gate = $dl;
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    if k_lam > 0 {
+        match p_scan {
+            6 => {
+                let [p0, p1, p2, p3, p4, p5] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5]];
+                let r0 = &a_rows[0..k_lam];
+                let r1 = &a_rows[ACTIVE_CAP..ACTIVE_CAP + k_lam];
+                let r2 = &a_rows[2 * ACTIVE_CAP..2 * ACTIVE_CAP + k_lam];
+                let r3 = &a_rows[3 * ACTIVE_CAP..3 * ACTIVE_CAP + k_lam];
+                let r4 = &a_rows[4 * ACTIVE_CAP..4 * ACTIVE_CAP + k_lam];
+                let r5 = &a_rows[5 * ACTIVE_CAP..5 * ACTIVE_CAP + k_lam];
+                let (c0, t0) = r0.as_chunks::<8>();
+                let (c1, t1) = r1.as_chunks::<8>();
+                let (c2, t2) = r2.as_chunks::<8>();
+                let (c3, t3) = r3.as_chunks::<8>();
+                let (c4, t4) = r4.as_chunks::<8>();
+                let (c5, t5) = r5.as_chunks::<8>();
+                for (ci, (((((v0, v1), v2), v3), v4), v5)) in c0
+                    .iter()
+                    .zip(c1.iter())
+                    .zip(c2.iter())
+                    .zip(c3.iter())
+                    .zip(c4.iter())
+                    .zip(c5.iter())
+                    .enumerate()
+                {
+                    let mut d = [0.0_f64; 8];
+                    for lane in 0..8 {
+                        d[lane] = ((p0 * v0[lane] + p1 * v1[lane])
+                            + (p2 * v2[lane] + p3 * v3[lane]))
+                            + (p4 * v4[lane] + p5 * v5[lane]);
+                    }
+                    let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
+                    let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
+                    if m0.max(m1) > gate {
+                        let base = ci * 8;
+                        for (lane, &dl) in d.iter().enumerate() {
+                            check_lam_hit!(base + lane, dl);
+                        }
+                    }
+                }
+                for (lane, (((((&v0, &v1), &v2), &v3), &v4), &v5)) in t0
+                    .iter()
+                    .zip(t1.iter())
+                    .zip(t2.iter())
+                    .zip(t3.iter())
+                    .zip(t4.iter())
+                    .zip(t5.iter())
+                    .enumerate()
+                {
+                    let dl = ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + (p4 * v4 + p5 * v5);
+                    check_lam_hit!(k8 + lane, dl);
+                }
+            }
+            _ => {
+                let mut idx = 0usize;
+                while idx < k8 {
+                    let mut d = [0.0_f64; 8];
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            let row = &a_rows[r * ACTIVE_CAP + idx..r * ACTIVE_CAP + idx + 8];
+                            for lane in 0..8 {
+                                d[lane] += pr * row[lane];
+                            }
+                        }
+                    }
+                    let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
+                    let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
+                    if m0.max(m1) > gate {
+                        for (lane, &dl) in d.iter().enumerate() {
+                            check_lam_hit!(idx + lane, dl);
+                        }
+                    }
+                    idx += 8;
+                }
+                for l in k8..k_lam {
+                    let mut dl = 0.0_f64;
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            dl += pr * a_rows[r * ACTIVE_CAP + l];
+                        }
+                    }
+                    check_lam_hit!(l, dl);
+                }
+            }
+        }
+    }
+
+    let neg_tol = -opt_tol;
+    if !act.extra_cols.is_empty() {
+        for &col in act.extra_cols {
+            if !is_basic[col] {
+                let col_slice = get_col(col, p, a_cols, override_col);
+                let val = c[col] - dot_fast4(pi, col_slice);
+                if val < neg_tol {
+                    let sc = if let Some(norms) = col_inv_norm {
+                        val * norms[col]
+                    } else {
+                        val
+                    };
+                    if sc < best {
+                        best = sc;
+                        best_j = Some(col);
+                    }
+                }
+            }
+        }
+    }
+
+    *best_score = best;
+    *enter_col = best_j;
+}
+
+/// 8-wide branchless-max-gated SIMD scale-invariant steepest-direction pricing over row-major `a_rows` (`p x q`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn price_rows_normalized(
+    p: usize,
+    q: usize,
+    a_rows: &[f64],
+    c: &[f64],
+    inv_norm: &[f64],
+    pi: &[f64],
+    is_basic: &[bool],
+    opt_tol: f64,
+    override_col: Option<(usize, &[f64])>,
+    zero_cost_prefix: usize,
+    unit_row: Option<usize>,
+    lam_max_inv_norm: f64,
+    best_score: &mut f64,
+    enter_col: &mut Option<usize>,
+) {
+    let neg_tol = -opt_tol;
+    let ov_idx = override_col.map(|(i, _)| i).unwrap_or(usize::MAX);
+    let mut best = *best_score;
+    let mut best_j = *enter_col;
+
+    let n_lam = zero_cost_prefix.min(q);
+    if n_lam > 0 {
+        let fold_unit = unit_row == Some(p - 1);
+        let p_scan = if fold_unit { p - 1 } else { p };
+        let pi_rts = if fold_unit { pi[p - 1] } else { 0.0 };
+        let max_inv = lam_max_inv_norm.max(1e-12);
+        let inv_max_inv = 1.0 / max_inv;
+        let thresh_min = opt_tol - pi_rts;
+        let mut gate = if best < 0.0 {
+            opt_tol.max((-best) * inv_max_inv * (1.0 - 1e-12)) - pi_rts
+        } else {
+            thresh_min
+        };
+        let n8 = (n_lam / 8) * 8;
+
+        macro_rules! check_lam {
+            ($col:expr, $dl:expr) => {
+                if $dl > gate && $dl > thresh_min && !is_basic[$col] && $col != ov_idx {
+                    let sc = -($dl + pi_rts) * inv_norm[$col];
+                    if sc < best {
+                        best = sc;
+                        best_j = Some($col);
+                        gate = opt_tol.max((-best) * inv_max_inv * (1.0 - 1e-12)) - pi_rts;
+                    }
+                }
+            };
+        }
+
+        match p_scan {
+            6 => {
+                let [p0, p1, p2, p3, p4, p5] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5]];
+                let r0 = &a_rows[0..n_lam];
+                let r1 = &a_rows[q..q + n_lam];
+                let r2 = &a_rows[2 * q..2 * q + n_lam];
+                let r3 = &a_rows[3 * q..3 * q + n_lam];
+                let r4 = &a_rows[4 * q..4 * q + n_lam];
+                let r5 = &a_rows[5 * q..5 * q + n_lam];
+                let (c0, t0) = r0.as_chunks::<8>();
+                let (c1, t1) = r1.as_chunks::<8>();
+                let (c2, t2) = r2.as_chunks::<8>();
+                let (c3, t3) = r3.as_chunks::<8>();
+                let (c4, t4) = r4.as_chunks::<8>();
+                let (c5, t5) = r5.as_chunks::<8>();
+                for (ci, (((((v0, v1), v2), v3), v4), v5)) in c0
+                    .iter()
+                    .zip(c1.iter())
+                    .zip(c2.iter())
+                    .zip(c3.iter())
+                    .zip(c4.iter())
+                    .zip(c5.iter())
+                    .enumerate()
+                {
+                    let mut d = [0.0_f64; 8];
+                    for lane in 0..8 {
+                        d[lane] = ((p0 * v0[lane] + p1 * v1[lane])
+                            + (p2 * v2[lane] + p3 * v3[lane]))
+                            + (p4 * v4[lane] + p5 * v5[lane]);
+                    }
+                    let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
+                    let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
+                    if m0.max(m1) > gate {
+                        let base = ci * 8;
+                        for (lane, &dl) in d.iter().enumerate() {
+                            check_lam!(base + lane, dl);
+                        }
+                    }
+                }
+                for (lane, (((((&v0, &v1), &v2), &v3), &v4), &v5)) in t0
+                    .iter()
+                    .zip(t1.iter())
+                    .zip(t2.iter())
+                    .zip(t3.iter())
+                    .zip(t4.iter())
+                    .zip(t5.iter())
+                    .enumerate()
+                {
+                    let dl = ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + (p4 * v4 + p5 * v5);
+                    check_lam!(n8 + lane, dl);
+                }
+            }
+            _ => {
+                let mut j = 0usize;
+                while j < n8 {
+                    let mut d = [0.0_f64; 8];
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            let row = &a_rows[r * q + j..r * q + j + 8];
+                            for lane in 0..8 {
+                                d[lane] += pr * row[lane];
+                            }
+                        }
+                    }
+                    let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
+                    let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
+                    if m0.max(m1) > gate {
+                        for (lane, &dl) in d.iter().enumerate() {
+                            check_lam!(j + lane, dl);
+                        }
+                    }
+                    j += 8;
+                }
+                for col in n8..n_lam {
+                    let mut dl = 0.0_f64;
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            dl += pr * a_rows[r * q + col];
+                        }
+                    }
+                    check_lam!(col, dl);
+                }
+            }
+        }
+    }
+
+    // Remaining columns n_lam..q (general path if n_lam == 0, else ~7 radial/slack columns).
+    let rem_len = q - n_lam;
+    let rem4 = n_lam + (rem_len / 4) * 4;
+    let mut j = n_lam;
+    while j < rem4 {
+        let mut d = [0.0_f64; 4];
+        for (r, &pr) in pi.iter().enumerate().take(p) {
+            if pr != 0.0 {
+                let row = &a_rows[r * q + j..r * q + j + 4];
+                d[0] += pr * row[0];
+                d[1] += pr * row[1];
+                d[2] += pr * row[2];
+                d[3] += pr * row[3];
+            }
+        }
+        for (lane, &dl) in d.iter().enumerate() {
+            let col = j + lane;
+            let val = c[col] - dl;
+            if val < neg_tol && !is_basic[col] && col != ov_idx {
+                let sc = val * inv_norm[col];
+                if sc < best {
+                    best = sc;
+                    best_j = Some(col);
+                }
+            }
+        }
+        j += 4;
+    }
+    for col in rem4..q {
+        if !is_basic[col] && col != ov_idx {
+            let mut d = 0.0_f64;
+            for (r, &pr) in pi.iter().enumerate().take(p) {
+                if pr != 0.0 {
+                    d += pr * a_rows[r * q + col];
+                }
+            }
+            let val = c[col] - d;
+            if val < neg_tol {
+                let sc = val * inv_norm[col];
+                if sc < best {
+                    best = sc;
+                    best_j = Some(col);
+                }
+            }
+        }
+    }
+
+    if let Some((ov_j, ov_col)) = override_col {
+        if ov_j < q && !is_basic[ov_j] {
+            let val = c[ov_j] - dot_fast4(pi, ov_col);
+            if val < neg_tol {
+                let sq = dot_fast4(ov_col, ov_col);
+                let sc = if sq > 1e-24 { val / sq.sqrt() } else { val };
+                if sc < best {
+                    best = sc;
+                    best_j = Some(ov_j);
+                }
+            }
+        }
+    }
+
+    *best_score = best;
     *enter_col = best_j;
 }
 
@@ -1790,12 +3169,14 @@ fn price_dantzig_fast(
     p: usize,
     q: usize,
     a_cols: &[f64],
+    override_col: Option<(usize, &[f64])>,
     c: &[f64],
     pi: &[f64],
     is_basic: &[bool],
     best_rc: &mut f64,
     enter_col: &mut Option<usize>,
 ) {
+    let ov_idx = override_col.map(|(i, _)| i).unwrap_or(usize::MAX);
     let mut best = *best_rc;
     let mut best_j = *enter_col;
 
@@ -1821,19 +3202,19 @@ fn price_dantzig_fast(
                 let r1 = c[j0 + 1] - d1;
                 let r2 = c[j0 + 2] - d2;
                 let r3 = c[j0 + 3] - d3;
-                if r0 < best && !is_basic[j0] {
+                if r0 < best && !is_basic[j0] && j0 != ov_idx {
                     best = r0;
                     best_j = Some(j0);
                 }
-                if r1 < best && !is_basic[j0 + 1] {
+                if r1 < best && !is_basic[j0 + 1] && j0 + 1 != ov_idx {
                     best = r1;
                     best_j = Some(j0 + 1);
                 }
-                if r2 < best && !is_basic[j0 + 2] {
+                if r2 < best && !is_basic[j0 + 2] && j0 + 2 != ov_idx {
                     best = r2;
                     best_j = Some(j0 + 2);
                 }
-                if r3 < best && !is_basic[j0 + 3] {
+                if r3 < best && !is_basic[j0 + 3] && j0 + 3 != ov_idx {
                     best = r3;
                     best_j = Some(j0 + 3);
                 }
@@ -1842,7 +3223,7 @@ fn price_dantzig_fast(
                 let s = &a_cols[j * 6..j * 6 + 6];
                 let d = ((p0 * s[0] + p1 * s[1]) + (p2 * s[2] + p3 * s[3])) + p4 * s[4] + p5 * s[5];
                 let r = c[j] - d;
-                if r < best && !is_basic[j] {
+                if r < best && !is_basic[j] && j != ov_idx {
                     best = r;
                     best_j = Some(j);
                 }
@@ -1875,19 +3256,19 @@ fn price_dantzig_fast(
                 let r1 = c[j0 + 1] - d1;
                 let r2 = c[j0 + 2] - d2;
                 let r3 = c[j0 + 3] - d3;
-                if r0 < best && !is_basic[j0] {
+                if r0 < best && !is_basic[j0] && j0 != ov_idx {
                     best = r0;
                     best_j = Some(j0);
                 }
-                if r1 < best && !is_basic[j0 + 1] {
+                if r1 < best && !is_basic[j0 + 1] && j0 + 1 != ov_idx {
                     best = r1;
                     best_j = Some(j0 + 1);
                 }
-                if r2 < best && !is_basic[j0 + 2] {
+                if r2 < best && !is_basic[j0 + 2] && j0 + 2 != ov_idx {
                     best = r2;
                     best_j = Some(j0 + 2);
                 }
-                if r3 < best && !is_basic[j0 + 3] {
+                if r3 < best && !is_basic[j0 + 3] && j0 + 3 != ov_idx {
                     best = r3;
                     best_j = Some(j0 + 3);
                 }
@@ -1899,7 +3280,7 @@ fn price_dantzig_fast(
                     + p5 * s[5]
                     + p6 * s[6];
                 let r = c[j] - d;
-                if r < best && !is_basic[j] {
+                if r < best && !is_basic[j] && j != ov_idx {
                     best = r;
                     best_j = Some(j);
                 }
@@ -1925,19 +3306,19 @@ fn price_dantzig_fast(
                 let r1 = c[j0 + 1] - d1;
                 let r2 = c[j0 + 2] - d2;
                 let r3 = c[j0 + 3] - d3;
-                if r0 < best && !is_basic[j0] {
+                if r0 < best && !is_basic[j0] && j0 != ov_idx {
                     best = r0;
                     best_j = Some(j0);
                 }
-                if r1 < best && !is_basic[j0 + 1] {
+                if r1 < best && !is_basic[j0 + 1] && j0 + 1 != ov_idx {
                     best = r1;
                     best_j = Some(j0 + 1);
                 }
-                if r2 < best && !is_basic[j0 + 2] {
+                if r2 < best && !is_basic[j0 + 2] && j0 + 2 != ov_idx {
                     best = r2;
                     best_j = Some(j0 + 2);
                 }
-                if r3 < best && !is_basic[j0 + 3] {
+                if r3 < best && !is_basic[j0 + 3] && j0 + 3 != ov_idx {
                     best = r3;
                     best_j = Some(j0 + 3);
                 }
@@ -1947,7 +3328,7 @@ fn price_dantzig_fast(
                 let d = ((p0 * s[0] + p1 * s[1]) + (p2 * s[2] + p3 * s[3]))
                     + ((p4 * s[4] + p5 * s[5]) + (p6 * s[6] + p7 * s[7]));
                 let r = c[j] - d;
-                if r < best && !is_basic[j] {
+                if r < best && !is_basic[j] && j != ov_idx {
                     best = r;
                     best_j = Some(j);
                 }
@@ -1955,6 +3336,9 @@ fn price_dantzig_fast(
         }
         _ => {
             for j in 0..q {
+                if j == ov_idx {
+                    continue;
+                }
                 let col = &a_cols[j * p..(j + 1) * p];
                 let rc = c[j] - dot_fast4(pi, col);
                 if rc < best && !is_basic[j] {
@@ -1965,15 +3349,24 @@ fn price_dantzig_fast(
         }
     }
 
+    if let Some((ov_j, ov_col)) = override_col {
+        if ov_j < q && !is_basic[ov_j] {
+            let rc = c[ov_j] - dot_fast4(pi, ov_col);
+            if rc < best {
+                best = rc;
+                best_j = Some(ov_j);
+            }
+        }
+    }
+
     *best_rc = best;
     *enter_col = best_j;
 }
 
-/// 4-wide vertical SIMD Dantzig pricing over row-major `a_rows` (`p x q`).
+/// 8-wide branchless-max-gated SIMD Dantzig pricing over row-major `a_rows` (`p x q`).
 ///
 /// Each row slice `&a_rows[r * q..(r + 1) * q]` is contiguous in column index `j`,
-/// so 4-column chunks compile directly to packed AVX2 `vfmadd231pd` / NEON `fmla.2d`
-/// with zero horizontal reductions.
+/// folding `unit_row` into the gate and skipping `c[]` loads on the zero-cost lambda prefix.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn price_dantzig_fast_rows(
@@ -1983,179 +3376,179 @@ fn price_dantzig_fast_rows(
     c: &[f64],
     pi: &[f64],
     is_basic: &[bool],
+    override_col: Option<(usize, &[f64])>,
+    zero_cost_prefix: usize,
+    unit_row: Option<usize>,
     best_rc: &mut f64,
     enter_col: &mut Option<usize>,
 ) {
+    let ov_idx = override_col.map(|(i, _)| i).unwrap_or(usize::MAX);
     let mut best = *best_rc;
     let mut best_j = *enter_col;
-    let blocks = q / 4;
-    let q4 = blocks * 4;
 
-    match p {
-        6 => {
-            let [p0, p1, p2, p3, p4, p5] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5]];
-            let r0 = &a_rows[0..q];
-            let r1 = &a_rows[q..2 * q];
-            let r2 = &a_rows[2 * q..3 * q];
-            let r3 = &a_rows[3 * q..4 * q];
-            let r4 = &a_rows[4 * q..5 * q];
-            let r5 = &a_rows[5 * q..6 * q];
-            let mut j = 0usize;
-            while j < q4 {
-                let c_blk = &c[j..j + 4];
-                let a0 = &r0[j..j + 4];
-                let a1 = &r1[j..j + 4];
-                let a2 = &r2[j..j + 4];
-                let a3 = &r3[j..j + 4];
-                let a4 = &r4[j..j + 4];
-                let a5 = &r5[j..j + 4];
-                let mut rc = [0.0_f64; 4];
-                for lane in 0..4 {
-                    let d = ((p0 * a0[lane] + p1 * a1[lane]) + (p2 * a2[lane] + p3 * a3[lane]))
-                        + (p4 * a4[lane] + p5 * a5[lane]);
-                    rc[lane] = c_blk[lane] - d;
-                }
-                for (lane, &val) in rc.iter().enumerate() {
-                    if val < best && !is_basic[j + lane] {
-                        best = val;
-                        best_j = Some(j + lane);
+    let n_lam = zero_cost_prefix.min(q);
+    if n_lam > 0 {
+        let fold_unit = unit_row == Some(p - 1);
+        let p_scan = if fold_unit { p - 1 } else { p };
+        let pi_rts = if fold_unit { pi[p - 1] } else { 0.0 };
+        let mut gate = (-best) - pi_rts;
+        let n8 = (n_lam / 8) * 8;
+
+        match p_scan {
+            6 => {
+                let [p0, p1, p2, p3, p4, p5] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5]];
+                let r0 = &a_rows[0..n_lam];
+                let r1 = &a_rows[q..q + n_lam];
+                let r2 = &a_rows[2 * q..2 * q + n_lam];
+                let r3 = &a_rows[3 * q..3 * q + n_lam];
+                let r4 = &a_rows[4 * q..4 * q + n_lam];
+                let r5 = &a_rows[5 * q..5 * q + n_lam];
+                let (c0, t0) = r0.as_chunks::<8>();
+                let (c1, t1) = r1.as_chunks::<8>();
+                let (c2, t2) = r2.as_chunks::<8>();
+                let (c3, t3) = r3.as_chunks::<8>();
+                let (c4, t4) = r4.as_chunks::<8>();
+                let (c5, t5) = r5.as_chunks::<8>();
+                for (ci, (((((v0, v1), v2), v3), v4), v5)) in c0
+                    .iter()
+                    .zip(c1.iter())
+                    .zip(c2.iter())
+                    .zip(c3.iter())
+                    .zip(c4.iter())
+                    .zip(c5.iter())
+                    .enumerate()
+                {
+                    let mut d = [0.0_f64; 8];
+                    for lane in 0..8 {
+                        d[lane] = ((p0 * v0[lane] + p1 * v1[lane])
+                            + (p2 * v2[lane] + p3 * v3[lane]))
+                            + (p4 * v4[lane] + p5 * v5[lane]);
+                    }
+                    let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
+                    let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
+                    if m0.max(m1) > gate {
+                        let base = ci * 8;
+                        for (lane, &dl) in d.iter().enumerate() {
+                            if dl > gate {
+                                let col = base + lane;
+                                if !is_basic[col] && col != ov_idx {
+                                    gate = dl;
+                                    best = -(dl + pi_rts);
+                                    best_j = Some(col);
+                                }
+                            }
+                        }
                     }
                 }
-                j += 4;
+                for (lane, (((((&v0, &v1), &v2), &v3), &v4), &v5)) in t0
+                    .iter()
+                    .zip(t1.iter())
+                    .zip(t2.iter())
+                    .zip(t3.iter())
+                    .zip(t4.iter())
+                    .zip(t5.iter())
+                    .enumerate()
+                {
+                    let dl = ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + (p4 * v4 + p5 * v5);
+                    let col = n8 + lane;
+                    if dl > gate && !is_basic[col] && col != ov_idx {
+                        gate = dl;
+                        best = -(dl + pi_rts);
+                        best_j = Some(col);
+                    }
+                }
             }
-            for col in q4..q {
-                let d = ((p0 * r0[col] + p1 * r1[col]) + (p2 * r2[col] + p3 * r3[col]))
-                    + (p4 * r4[col] + p5 * r5[col]);
-                let val = c[col] - d;
-                if val < best && !is_basic[col] {
-                    best = val;
-                    best_j = Some(col);
+            _ => {
+                let mut j = 0usize;
+                while j < n8 {
+                    let mut d = [0.0_f64; 8];
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            let row = &a_rows[r * q + j..r * q + j + 8];
+                            for lane in 0..8 {
+                                d[lane] += pr * row[lane];
+                            }
+                        }
+                    }
+                    let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
+                    let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
+                    if m0.max(m1) > gate {
+                        for (lane, &dl) in d.iter().enumerate() {
+                            if dl > gate {
+                                let col = j + lane;
+                                if !is_basic[col] && col != ov_idx {
+                                    gate = dl;
+                                    best = -(dl + pi_rts);
+                                    best_j = Some(col);
+                                }
+                            }
+                        }
+                    }
+                    j += 8;
+                }
+                for col in n8..n_lam {
+                    let mut dl = 0.0_f64;
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            dl += pr * a_rows[r * q + col];
+                        }
+                    }
+                    if dl > gate && !is_basic[col] && col != ov_idx {
+                        gate = dl;
+                        best = -(dl + pi_rts);
+                        best_j = Some(col);
+                    }
                 }
             }
         }
-        7 => {
-            let [p0, p1, p2, p3, p4, p5, p6] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5], pi[6]];
-            let r0 = &a_rows[0..q];
-            let r1 = &a_rows[q..2 * q];
-            let r2 = &a_rows[2 * q..3 * q];
-            let r3 = &a_rows[3 * q..4 * q];
-            let r4 = &a_rows[4 * q..5 * q];
-            let r5 = &a_rows[5 * q..6 * q];
-            let r6 = &a_rows[6 * q..7 * q];
-            let mut j = 0usize;
-            while j < q4 {
-                let c_blk = &c[j..j + 4];
-                let a0 = &r0[j..j + 4];
-                let a1 = &r1[j..j + 4];
-                let a2 = &r2[j..j + 4];
-                let a3 = &r3[j..j + 4];
-                let a4 = &r4[j..j + 4];
-                let a5 = &r5[j..j + 4];
-                let a6 = &r6[j..j + 4];
-                let mut rc = [0.0_f64; 4];
-                for lane in 0..4 {
-                    let d = ((p0 * a0[lane] + p1 * a1[lane]) + (p2 * a2[lane] + p3 * a3[lane]))
-                        + ((p4 * a4[lane] + p5 * a5[lane]) + p6 * a6[lane]);
-                    rc[lane] = c_blk[lane] - d;
-                }
-                for (lane, &val) in rc.iter().enumerate() {
-                    if val < best && !is_basic[j + lane] {
-                        best = val;
-                        best_j = Some(j + lane);
-                    }
-                }
-                j += 4;
-            }
-            for col in q4..q {
-                let d = ((p0 * r0[col] + p1 * r1[col]) + (p2 * r2[col] + p3 * r3[col]))
-                    + ((p4 * r4[col] + p5 * r5[col]) + p6 * r6[col]);
-                let val = c[col] - d;
-                if val < best && !is_basic[col] {
-                    best = val;
-                    best_j = Some(col);
-                }
+    }
+
+    let rem_len = q - n_lam;
+    let rem4 = n_lam + (rem_len / 4) * 4;
+    let mut j = n_lam;
+    while j < rem4 {
+        let mut d = [0.0_f64; 4];
+        for (r, &pr) in pi.iter().enumerate().take(p) {
+            if pr != 0.0 {
+                let row = &a_rows[r * q + j..r * q + j + 4];
+                d[0] += pr * row[0];
+                d[1] += pr * row[1];
+                d[2] += pr * row[2];
+                d[3] += pr * row[3];
             }
         }
-        8 => {
-            let [p0, p1, p2, p3, p4, p5, p6, p7] =
-                [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5], pi[6], pi[7]];
-            let r0 = &a_rows[0..q];
-            let r1 = &a_rows[q..2 * q];
-            let r2 = &a_rows[2 * q..3 * q];
-            let r3 = &a_rows[3 * q..4 * q];
-            let r4 = &a_rows[4 * q..5 * q];
-            let r5 = &a_rows[5 * q..6 * q];
-            let r6 = &a_rows[6 * q..7 * q];
-            let r7 = &a_rows[7 * q..8 * q];
-            let mut j = 0usize;
-            while j < q4 {
-                let c_blk = &c[j..j + 4];
-                let a0 = &r0[j..j + 4];
-                let a1 = &r1[j..j + 4];
-                let a2 = &r2[j..j + 4];
-                let a3 = &r3[j..j + 4];
-                let a4 = &r4[j..j + 4];
-                let a5 = &r5[j..j + 4];
-                let a6 = &r6[j..j + 4];
-                let a7 = &r7[j..j + 4];
-                let mut rc = [0.0_f64; 4];
-                for lane in 0..4 {
-                    let d = ((p0 * a0[lane] + p1 * a1[lane]) + (p2 * a2[lane] + p3 * a3[lane]))
-                        + ((p4 * a4[lane] + p5 * a5[lane]) + (p6 * a6[lane] + p7 * a7[lane]));
-                    rc[lane] = c_blk[lane] - d;
-                }
-                for (lane, &val) in rc.iter().enumerate() {
-                    if val < best && !is_basic[j + lane] {
-                        best = val;
-                        best_j = Some(j + lane);
-                    }
-                }
-                j += 4;
-            }
-            for col in q4..q {
-                let d = ((p0 * r0[col] + p1 * r1[col]) + (p2 * r2[col] + p3 * r3[col]))
-                    + ((p4 * r4[col] + p5 * r5[col]) + (p6 * r6[col] + p7 * r7[col]));
-                let val = c[col] - d;
-                if val < best && !is_basic[col] {
-                    best = val;
-                    best_j = Some(col);
-                }
+        for (lane, &dl) in d.iter().enumerate() {
+            let col = j + lane;
+            let val = c[col] - dl;
+            if val < best && !is_basic[col] && col != ov_idx {
+                best = val;
+                best_j = Some(col);
             }
         }
-        _ => {
-            let mut j = 0usize;
-            while j < q4 {
-                let mut d = [0.0_f64; 4];
-                for (r, &pr) in pi.iter().enumerate().take(p) {
-                    if pr != 0.0 {
-                        let row = &a_rows[r * q + j..r * q + j + 4];
-                        d[0] += pr * row[0];
-                        d[1] += pr * row[1];
-                        d[2] += pr * row[2];
-                        d[3] += pr * row[3];
-                    }
+        j += 4;
+    }
+    for col in rem4..q {
+        if !is_basic[col] && col != ov_idx {
+            let mut d = 0.0_f64;
+            for (r, &pr) in pi.iter().enumerate().take(p) {
+                if pr != 0.0 {
+                    d += pr * a_rows[r * q + col];
                 }
-                for lane in 0..4 {
-                    let val = c[j + lane] - d[lane];
-                    if val < best && !is_basic[j + lane] {
-                        best = val;
-                        best_j = Some(j + lane);
-                    }
-                }
-                j += 4;
             }
-            for col in q4..q {
-                let mut d = 0.0_f64;
-                for (r, &pr) in pi.iter().enumerate().take(p) {
-                    if pr != 0.0 {
-                        d += pr * a_rows[r * q + col];
-                    }
-                }
-                let val = c[col] - d;
-                if val < best && !is_basic[col] {
-                    best = val;
-                    best_j = Some(col);
-                }
+            let val = c[col] - d;
+            if val < best {
+                best = val;
+                best_j = Some(col);
+            }
+        }
+    }
+
+    if let Some((ov_j, ov_col)) = override_col {
+        if ov_j < q && !is_basic[ov_j] {
+            let val = c[ov_j] - dot_fast4(pi, ov_col);
+            if val < best {
+                best = val;
+                best_j = Some(ov_j);
             }
         }
     }

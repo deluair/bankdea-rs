@@ -1794,7 +1794,8 @@ fn run_estimate(args: &CliArgs) -> Result<(), String> {
         ("truncreg_sw07".to_string(), sw07_json),
     ]);
 
-    emit_json(&payload, args.output_path.as_deref())
+    emit_json(&payload, args.output_path.as_deref())?;
+    Ok(())
 }
 
 fn run_parity(args: &CliArgs) -> Result<(), String> {
@@ -2089,7 +2090,8 @@ fn run_parity(args: &CliArgs) -> Result<(), String> {
         ("sw07_algorithm2".to_string(), sw07_a2_json),
     ]);
 
-    emit_json(&payload, args.output_path.as_deref())
+    emit_json(&payload, args.output_path.as_deref())?;
+    Ok(())
 }
 
 fn median_of(values: &[f64]) -> Result<f64, String> {
@@ -2228,6 +2230,21 @@ fn run_bench(args: &CliArgs) -> Result<(), String> {
         ),
     ]);
 
+    let threads_used = effective_threads(args.num_threads);
+    let threads_1_ms = if threads_used > 1 {
+        let mut single_args = args.clone();
+        single_args.num_threads = 1;
+        let t1_out = run_full_pipeline(&data, &single_args, boot_reps, l1_reps, l2_reps)?;
+        t1_out.total_ms
+    } else {
+        median_ms
+    };
+    let thread_speedup = if median_ms > 0.0 {
+        threads_1_ms / median_ms
+    } else {
+        1.0
+    };
+
     let payload = JsonValue::Object(vec![
         (
             "command".to_string(),
@@ -2268,13 +2285,23 @@ fn run_bench(args: &CliArgs) -> Result<(), String> {
         ("warm_runs".to_string(), JsonValue::Int(args.runs as i64)),
         (
             "threads_used".to_string(),
-            JsonValue::Int(effective_threads(args.num_threads) as i64),
+            JsonValue::Int(threads_used as i64),
         ),
         ("load_ms".to_string(), JsonValue::Number(load_ms)),
         ("cold_ms".to_string(), JsonValue::Number(cold_ms)),
         ("cold_stage_ms".to_string(), cold_stages),
         ("warm_runs_ms".to_string(), num_array(&warm_totals)),
         ("median_ms".to_string(), JsonValue::Number(median_ms)),
+        ("scale_ms_median".to_string(), JsonValue::Number(median_ms)),
+        (
+            "threads_scaling".to_string(),
+            JsonValue::Object(vec![
+                ("threads_1_ms".to_string(), JsonValue::Number(threads_1_ms)),
+                ("threads_n".to_string(), JsonValue::Int(threads_used as i64)),
+                ("threads_n_ms".to_string(), JsonValue::Number(median_ms)),
+                ("speedup".to_string(), JsonValue::Number(thread_speedup)),
+            ]),
+        ),
         ("mean_ms".to_string(), JsonValue::Number(mean_ms)),
         ("min_ms".to_string(), JsonValue::Number(min_ms)),
         ("max_ms".to_string(), JsonValue::Number(max_ms)),
@@ -2310,7 +2337,8 @@ fn run_bench(args: &CliArgs) -> Result<(), String> {
         ("estimates".to_string(), key_estimates),
     ]);
 
-    emit_json(&payload, args.output_path.as_deref())
+    emit_json(&payload, args.output_path.as_deref())?;
+    Ok(())
 }
 
 fn build_demo_banking_panel(n: usize, seed: u64) -> Result<LoadedBankData, String> {
@@ -2636,7 +2664,8 @@ fn run() -> Result<(), String> {
             };
             let res = solve_dea(&dataset, &cfg).map_err(|e| e.to_string())?;
             let payload = dea_full_parity_json(&res);
-            emit_json(&payload, args.output_path.as_deref())
+            emit_json(&payload, args.output_path.as_deref())?;
+            Ok(())
         }
         "malmquist" => {
             let path = args
@@ -2661,7 +2690,8 @@ fn run() -> Result<(), String> {
             };
             let res = solve_malmquist(&panel, &cfg).map_err(|e| e.to_string())?;
             let payload = malmquist_json(&res, false);
-            emit_json(&payload, args.output_path.as_deref())
+            emit_json(&payload, args.output_path.as_deref())?;
+            Ok(())
         }
         "bootstrap" => {
             let path = args
@@ -2684,7 +2714,8 @@ fn run() -> Result<(), String> {
             };
             let res = simar_wilson_1998_bootstrap(&dataset, &cfg).map_err(|e| e.to_string())?;
             let payload = bootstrap_json(&res, false);
-            emit_json(&payload, args.output_path.as_deref())
+            emit_json(&payload, args.output_path.as_deref())?;
+            Ok(())
         }
         "truncreg" => {
             let path = args
@@ -2775,7 +2806,8 @@ fn run() -> Result<(), String> {
                     ("sigma".to_string(), coef_to_json(&res.sigma_inference)),
                 ])
             };
-            emit_json(&payload, args.output_path.as_deref())
+            emit_json(&payload, args.output_path.as_deref())?;
+            Ok(())
         }
         other => Err(format!("unknown command '{other}' (run `bankdea help`)")),
     }

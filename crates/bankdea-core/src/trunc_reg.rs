@@ -5,15 +5,15 @@ use std::f64::consts::PI;
 
 use crate::data::{DeaDataset, EnvironmentalData};
 use crate::dea::{
-    resolve_num_threads, solve_stage1_scores_with_self_basis, BootstrapDeaWorkspace, Orientation,
-    ReturnsToScale,
+    resolve_num_threads, solve_stage1_scores_and_bases_with_self_basis,
+    solve_stage1_scores_with_self_basis, BootstrapDeaWorkspace, Orientation, ReturnsToScale,
 };
 use crate::error::{BankdeaError, Result};
 use crate::linalg::{
-    chi2_sf, dot_fast4, inv_mills_neg_deriv, inv_mills_ratio, kahan_sum, laplace_tail_cf,
-    one_minus_inv_mills_neg_deriv, quantile_type7, quantile_type7_presorted, scale_copy_fast4,
-    std_normal_cdf, std_normal_log_cdf, student_t_two_sided_pvalue, CholeskyFactorization,
-    DenseMatrix, LuFactorization, QrFactorization, WelfordAccumulator,
+    chi2_sf, dot_fast4, inv_mills_ratio, kahan_sum, laplace_tail_cf, quantile_type7,
+    quantile_type7_presorted, scale_copy_fast4, std_normal_cdf, std_normal_log_cdf, std_normal_pdf,
+    student_t_two_sided_pvalue, CholeskyFactorization, DenseMatrix, LuFactorization,
+    QrFactorization, WelfordAccumulator,
 };
 use crate::rng::Xoshiro256PlusPlus;
 use crate::simplex::SimplexConfig;
@@ -343,10 +343,17 @@ fn eval_loglik_grad_hess_eta_into(
         let a_i = (zb - c) * inv_sigma;
         let (ll_i, g_beta_coef, g_eta_i, h_bb_weight, h_b_eta_coef, h_eta_eta_i) = if a_i >= -5.0 {
             let e_i = (yi - zb) * inv_sigma;
-            let log_phi_a = std_normal_log_cdf(a_i);
-            let lam = inv_mills_ratio(a_i);
-            let kap = inv_mills_neg_deriv(a_i);
-            let omk = one_minus_inv_mills_neg_deriv(a_i);
+            // Single CDF + single PDF evaluation replaces 4 redundant erfc_accurate calls.
+            let (log_phi_a, cdf) = if a_i >= 5.0 {
+                let tail = std_normal_cdf(-a_i);
+                ((-tail).ln_1p(), 1.0 - tail)
+            } else {
+                let c_val = std_normal_cdf(a_i);
+                (c_val.ln(), c_val)
+            };
+            let lam = std_normal_pdf(a_i) / cdf;
+            let kap = (lam * (a_i + lam)).clamp(0.0, 1.0);
+            let omk = (1.0 - kap).max(0.0);
 
             let ll_i = -half_ln_2pi - eta - 0.5 * e_i * e_i - log_phi_a;
             let g_b = (e_i - lam) * inv_sigma;
@@ -1012,10 +1019,7 @@ fn compute_observation_scores(
 
     for (i, &yi) in y.iter().enumerate().take(m) {
         let z_row = &z_slice[i * k..(i + 1) * k];
-        let mut zb = 0.0_f64;
-        for j in 0..k {
-            zb += z_row[j] * beta[j];
-        }
+        let zb = dot_fast4(z_row, beta);
         let a_i = (zb - c) * inv_sigma;
         let (g_b_coef, g_sigma_i) = if a_i >= -5.0 {
             let e_i = (yi - zb) * inv_sigma;
@@ -1613,14 +1617,15 @@ pub fn simar_wilson_2007_algorithm2(
     let c = config.trunc_reg.truncation_point;
     let threads = resolve_num_threads(config.num_threads);
 
-    // 1. Original Stage 1 DEA inefficiency scores delta_i >= 1.
-    let orig_scores_opt = solve_stage1_scores_with_self_basis(
+    // 1. Original Stage 1 DEA inefficiency scores delta_i >= 1 & optimal bases for L1 warm-starts.
+    let (orig_scores_opt, orig_bases, _) = solve_stage1_scores_and_bases_with_self_basis(
         dataset,
         dataset,
         config.orientation,
         config.rts,
         &config.simplex,
         threads,
+        true,
     )?;
     let mut original_delta = Vec::with_capacity(n);
     for (i, opt) in orig_scores_opt.into_iter().enumerate() {
@@ -1675,13 +1680,18 @@ pub fn simar_wilson_2007_algorithm2(
             let start = tid * chunk_size;
             let mu_ref = &mu_all;
             let orig_delta_ref = &original_delta;
+            let orig_bases_ref = &orig_bases;
             let seed_ref = &frontier_seed;
             let sigma_s1 = stage1_mle.sigma;
 
             handles.push(scope.spawn(move || -> Result<()> {
                 let mut delta_star = vec![0.0_f64; n];
-                let mut pseudo_in = x_orig.to_vec();
-                let mut pseudo_out = y_orig.to_vec();
+                let mut rank_idx: Vec<usize> = (0..n).collect();
+                let mut priority_seed = Vec::with_capacity(256);
+                let mut pseudo_buf = match config.orientation {
+                    Orientation::Input => vec![0.0_f64; x_orig.len()],
+                    Orientation::Output => vec![0.0_f64; y_orig.len()],
+                };
                 let mut dea_ws = BootstrapDeaWorkspace::new(
                     n,
                     m_in,
@@ -1691,6 +1701,15 @@ pub fn simar_wilson_2007_algorithm2(
                     &config.simplex,
                     seed_ref,
                 )?;
+                let q_slack_start = n + 1;
+                let q_total_s1 = n
+                    + 1
+                    + m_in
+                    + s_out
+                    + usize::from(matches!(
+                        config.rts,
+                        ReturnsToScale::Nirs | ReturnsToScale::Ndrs
+                    ));
 
                 for (offset, rep_out) in out_chunk.chunks_exact_mut(n).enumerate() {
                     let b = start + offset;
@@ -1699,6 +1718,28 @@ pub fn simar_wilson_2007_algorithm2(
                     for j in 0..n {
                         delta_star[j] = rng.next_left_truncated_normal(mu_ref[j], sigma_s1, c)?;
                     }
+
+                    // Seed active pricing cache with pseudo-frontier candidates (delta_star closest to 1.0).
+                    let n_slacks = q_total_s1 - q_slack_start;
+                    let k_front = 64usize.min(128usize.saturating_sub(n_slacks)).min(n);
+                    priority_seed.clear();
+                    if k_front > 0 && n > 32 {
+                        let cmp = |&a: &usize, &b_idx: &usize| {
+                            delta_star[a].total_cmp(&delta_star[b_idx])
+                        };
+                        if k_front < n {
+                            rank_idx.select_nth_unstable_by(k_front, cmp);
+                        }
+                        priority_seed.extend_from_slice(&rank_idx[..k_front]);
+                    }
+                    for slack_col in q_slack_start..q_total_s1 {
+                        priority_seed.push(slack_col);
+                    }
+                    let prio_opt = if n > 32 {
+                        Some(priority_seed.as_slice())
+                    } else {
+                        None
+                    };
 
                     // Update pseudo-dataset (X_b*, Y_b*) in-place per SW07 Algorithm #2 Step 3.
                     match config.orientation {
@@ -1709,9 +1750,20 @@ pub fn simar_wilson_2007_algorithm2(
                                 scale_copy_fast4(
                                     ratio,
                                     &x_orig[off..off + m_in],
-                                    &mut pseudo_in[off..off + m_in],
+                                    &mut pseudo_buf[off..off + m_in],
                                 );
                             }
+                            dea_ws.evaluate_into_warm(
+                                x_orig,
+                                y_orig,
+                                &pseudo_buf,
+                                y_orig,
+                                true,
+                                false,
+                                Some(orig_bases_ref.as_slice()),
+                                prio_opt,
+                                rep_out,
+                            )?;
                         }
                         Orientation::Output => {
                             for j in 0..n {
@@ -1720,13 +1772,22 @@ pub fn simar_wilson_2007_algorithm2(
                                 scale_copy_fast4(
                                     ratio,
                                     &y_orig[off..off + s_out],
-                                    &mut pseudo_out[off..off + s_out],
+                                    &mut pseudo_buf[off..off + s_out],
                                 );
                             }
+                            dea_ws.evaluate_into_warm(
+                                x_orig,
+                                y_orig,
+                                x_orig,
+                                &pseudo_buf,
+                                false,
+                                true,
+                                Some(orig_bases_ref.as_slice()),
+                                prio_opt,
+                                rep_out,
+                            )?;
                         }
                     }
-
-                    dea_ws.evaluate_into(x_orig, y_orig, &pseudo_in, &pseudo_out, rep_out)?;
                     if config.orientation == Orientation::Input {
                         for val in rep_out.iter_mut() {
                             if val.is_finite() && *val > 0.0 {

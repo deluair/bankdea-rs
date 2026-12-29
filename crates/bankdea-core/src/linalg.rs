@@ -5,6 +5,17 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use crate::error::{BankdeaError, Result};
 
+/// Dimension threshold above which dense matrix kernels switch to cache-tiled/blocked algorithms.
+const BLOCK_THRESHOLD: usize = 64;
+/// Row tile size for cache-blocked matrix multiplication.
+const GEMM_BM: usize = 64;
+/// Inner-dimension tile size for cache-blocked matrix multiplication.
+const GEMM_BK: usize = 32;
+/// Column tile size for cache-blocked matrix multiplication.
+const GEMM_BN: usize = 64;
+/// Panel width for right-looking blocked LU, Cholesky, and Compact-WY Householder QR.
+const PANEL_NB: usize = 32;
+
 /// Row-major dense floating-point matrix ($m \times n$).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DenseMatrix {
@@ -101,10 +112,32 @@ impl DenseMatrix {
 
     /// Returns the transpose $A^\top$.
     pub fn transpose(&self) -> Result<Self> {
-        let mut out = Self::zeros(self.ncols, self.nrows)?;
-        for i in 0..self.nrows {
-            for j in 0..self.ncols {
-                out.data[j * self.nrows + i] = self.data[i * self.ncols + j];
+        let m = self.nrows;
+        let n = self.ncols;
+        let mut out = Self::zeros(n, m)?;
+        if m > BLOCK_THRESHOLD && n > BLOCK_THRESHOLD {
+            const TB: usize = 32;
+            let mut ii = 0usize;
+            while ii < m {
+                let i_end = (ii + TB).min(m);
+                let mut jj = 0usize;
+                while jj < n {
+                    let j_end = (jj + TB).min(n);
+                    for i in ii..i_end {
+                        let src_off = i * n;
+                        for j in jj..j_end {
+                            out.data[j * m + i] = self.data[src_off + j];
+                        }
+                    }
+                    jj += TB;
+                }
+                ii += TB;
+            }
+        } else {
+            for i in 0..m {
+                for j in 0..n {
+                    out.data[j * m + i] = self.data[i * n + j];
+                }
             }
         }
         Ok(out)
@@ -127,7 +160,11 @@ impl DenseMatrix {
         Ok(out)
     }
 
-    /// Computes matrix-matrix product $C = A B$ with compensated accumulation.
+    /// Computes matrix-matrix product $C = A B$.
+    ///
+    /// Uses Neumaier-compensated inner products for matrices up to `64x64`, and
+    /// switches to L1-resident cache-tiled 4-row register-blocked GEMM when any
+    /// dimension exceeds `64`.
     pub fn mat_mul(&self, other: &Self) -> Result<Self> {
         if self.ncols != other.nrows {
             return Err(BankdeaError::DimensionMismatch {
@@ -140,6 +177,24 @@ impl DenseMatrix {
         let k = self.ncols;
         let n = other.ncols;
         let mut out = Self::zeros(m, n)?;
+        if m == 0 || k == 0 || n == 0 {
+            return Ok(out);
+        }
+        if m > BLOCK_THRESHOLD || k > BLOCK_THRESHOLD || n > BLOCK_THRESHOLD {
+            gemm_blocked_add(
+                m,
+                k,
+                n,
+                &self.data,
+                k,
+                &other.data,
+                n,
+                &mut out.data,
+                n,
+                1.0,
+            );
+            return Ok(out);
+        }
         for i in 0..m {
             let a_row = &self.data[i * k..(i + 1) * k];
             for j in 0..n {
@@ -162,10 +217,82 @@ impl DenseMatrix {
     }
 
     /// Computes symmetric Gram matrix $A^\top A \in \mathbb{R}^{n \times n}$.
+    ///
+    /// Uses Neumaier-compensated accumulation for matrices up to `64x64` and
+    /// cache-tiled symmetric rank-$k$ updates when dimensions exceed `64`.
     pub fn xt_x(&self) -> Result<Self> {
         let m = self.nrows;
         let n = self.ncols;
         let mut out = Self::zeros(n, n)?;
+        if m == 0 || n == 0 {
+            return Ok(out);
+        }
+        if m > BLOCK_THRESHOLD || n > BLOCK_THRESHOLD {
+            let mut i0 = 0usize;
+            while i0 < m {
+                let i_end = (i0 + GEMM_BM).min(m);
+                let mut j1_0 = 0usize;
+                while j1_0 < n {
+                    let j1_end = (j1_0 + GEMM_BN).min(n);
+                    let mut j2_0 = j1_0;
+                    while j2_0 < n {
+                        let j2_end = (j2_0 + GEMM_BN).min(n);
+                        for i in i0..i_end {
+                            let a_row = &self.data[i * n..(i + 1) * n];
+                            let b_tile = &a_row[j2_0..j2_end];
+                            let mut j1 = j1_0;
+                            if j2_0 > j1_0 {
+                                // Strictly off-diagonal column tile: 4-row unrolled contiguous AXPY.
+                                while j1 + 4 <= j1_end {
+                                    let a0 = a_row[j1];
+                                    let a1 = a_row[j1 + 1];
+                                    let a2 = a_row[j1 + 2];
+                                    let a3 = a_row[j1 + 3];
+                                    let (r0, rest) = out.data[j1 * n..].split_at_mut(n);
+                                    let (r1, rest) = rest.split_at_mut(n);
+                                    let (r2, r3) = rest.split_at_mut(n);
+                                    axpy_pos_fast4(a0, b_tile, &mut r0[j2_0..j2_end]);
+                                    axpy_pos_fast4(a1, b_tile, &mut r1[j2_0..j2_end]);
+                                    axpy_pos_fast4(a2, b_tile, &mut r2[j2_0..j2_end]);
+                                    axpy_pos_fast4(a3, b_tile, &mut r3[j2_0..j2_end]);
+                                    j1 += 4;
+                                }
+                                while j1 < j1_end {
+                                    let a0 = a_row[j1];
+                                    axpy_pos_fast4(
+                                        a0,
+                                        b_tile,
+                                        &mut out.data[j1 * n + j2_0..j1 * n + j2_end],
+                                    );
+                                    j1 += 1;
+                                }
+                            } else {
+                                // Diagonal tile: upper triangle j2 >= j1.
+                                for j1_cur in j1_0..j1_end {
+                                    let a0 = a_row[j1_cur];
+                                    if a0 != 0.0 {
+                                        axpy_pos_fast4(
+                                            a0,
+                                            &a_row[j1_cur..j2_end],
+                                            &mut out.data[j1_cur * n + j1_cur..j1_cur * n + j2_end],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        j2_0 += GEMM_BN;
+                    }
+                    j1_0 += GEMM_BN;
+                }
+                i0 += GEMM_BM;
+            }
+            for j1 in 0..n {
+                for j2 in (j1 + 1)..n {
+                    out.data[j2 * n + j1] = out.data[j1 * n + j2];
+                }
+            }
+            return Ok(out);
+        }
         for j1 in 0..n {
             for j2 in j1..n {
                 let mut sum = 0.0_f64;
@@ -188,7 +315,8 @@ impl DenseMatrix {
         Ok(out)
     }
 
-    /// Computes $A^\top y \in \mathbb{R}^n$ with compensated summation.
+    /// Computes $A^\top y \in \mathbb{R}^n$ with cache-friendly row-major traversal
+    /// and per-column Neumaier-compensated summation.
     pub fn xt_y(&self, y: &[f64]) -> Result<Vec<f64>> {
         if y.len() != self.nrows {
             return Err(BankdeaError::DimensionMismatch {
@@ -200,20 +328,26 @@ impl DenseMatrix {
         let m = self.nrows;
         let n = self.ncols;
         let mut out = vec![0.0_f64; n];
-        for j in 0..n {
-            let mut sum = 0.0_f64;
-            let mut comp = 0.0_f64;
-            for (i, &yi) in y.iter().enumerate().take(m) {
-                let prod = self.data[i * n + j] * yi;
+        let mut comp = vec![0.0_f64; n];
+        for (i, &yi) in y.iter().enumerate().take(m) {
+            if yi == 0.0 {
+                continue;
+            }
+            let row = &self.data[i * n..(i + 1) * n];
+            for j in 0..n {
+                let prod = row[j] * yi;
+                let sum = out[j];
                 let t = sum + prod;
                 if sum.abs() >= prod.abs() {
-                    comp += (sum - t) + prod;
+                    comp[j] += (sum - t) + prod;
                 } else {
-                    comp += (prod - t) + sum;
+                    comp[j] += (prod - t) + sum;
                 }
-                sum = t;
+                out[j] = t;
             }
-            out[j] = sum + comp;
+        }
+        for j in 0..n {
+            out[j] += comp[j];
         }
         Ok(out)
     }
@@ -306,6 +440,11 @@ impl LuFactorization {
 
         let lu = &mut self.lu[..expected];
         let piv = &mut self.piv[..n];
+
+        if n > BLOCK_THRESHOLD {
+            lu_blocked_into(n, lu, piv, &mut self.parity, piv_tol)?;
+            return Ok(());
+        }
 
         for k in 0..n {
             let mut pivot_row = k;
@@ -535,6 +674,9 @@ impl CholeskyFactorization {
             }
         }
         lower.fill(0.0);
+        if n > BLOCK_THRESHOLD {
+            return cholesky_blocked_into(n, a_data, lower);
+        }
         for i in 0..n {
             for j in 0..=i {
                 let a_ij = 0.5 * (a_data[i * n + j] + a_data[j * n + i]);
@@ -656,9 +798,11 @@ impl CholeskyFactorization {
         let n = self.n;
         let mut inv = DenseMatrix::zeros(n, n)?;
         let mut e = vec![0.0_f64; n];
+        let mut y = vec![0.0_f64; n];
+        let mut col = vec![0.0_f64; n];
         for j in 0..n {
             e[j] = 1.0;
-            let col = self.solve(&e)?;
+            Self::solve_lower_into(n, &self.lower, &e, &mut y, &mut col)?;
             e[j] = 0.0;
             for i in 0..n {
                 inv.data[i * n + j] = col[i];
@@ -764,6 +908,457 @@ pub(crate) fn axpy_neg_fast4(alpha: f64, x: &[f64], y: &mut [f64]) {
     }
 }
 
+/// 4x-unrolled in-place vector update $y \leftarrow y + \alpha x$ for cache-blocked GEMM
+/// and explicit-inverse BTRAN updates.
+#[inline(always)]
+pub(crate) fn axpy_pos_fast4(alpha: f64, x: &[f64], y: &mut [f64]) {
+    let (xc, xr) = x.as_chunks::<4>();
+    let (yc, yr) = y.as_chunks_mut::<4>();
+    for (a, b) in xc.iter().zip(yc.iter_mut()) {
+        b[0] += alpha * a[0];
+        b[1] += alpha * a[1];
+        b[2] += alpha * a[2];
+        b[3] += alpha * a[3];
+    }
+    for (&a, b) in xr.iter().zip(yr.iter_mut()) {
+        *b += alpha * a;
+    }
+}
+
+/// L1-resident cache-tiled 4-row register-blocked matrix multiplication:
+/// $C \leftarrow C + \alpha A B$, where `a` is `m x k` (stride `lda`), `b` is `k x n`
+/// (stride `ldb`), and `c` is `m x n` (stride `ldc`).
+#[allow(clippy::too_many_arguments)]
+fn gemm_blocked_add(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+    alpha: f64,
+) {
+    let mut b_pack = [0.0_f64; GEMM_BK * GEMM_BN];
+
+    let mut j0 = 0usize;
+    while j0 < n {
+        let bn = (n - j0).min(GEMM_BN);
+        let mut r0 = 0usize;
+        while r0 < k {
+            let bk = (k - r0).min(GEMM_BK);
+            // Pack B[r0..r0+bk, j0..j0+bn] into contiguous L1-resident buffer.
+            for r in 0..bk {
+                let src = &b[(r0 + r) * ldb + j0..(r0 + r) * ldb + j0 + bn];
+                let dst = &mut b_pack[r * bn..(r + 1) * bn];
+                dst.copy_from_slice(src);
+            }
+
+            let mut i0 = 0usize;
+            while i0 < m {
+                let bm = (m - i0).min(GEMM_BM);
+                let mut i = i0;
+                let i_end = i0 + bm;
+                while i + 4 <= i_end {
+                    let a0_row = &a[i * lda + r0..i * lda + r0 + bk];
+                    let a1_row = &a[(i + 1) * lda + r0..(i + 1) * lda + r0 + bk];
+                    let a2_row = &a[(i + 2) * lda + r0..(i + 2) * lda + r0 + bk];
+                    let a3_row = &a[(i + 3) * lda + r0..(i + 3) * lda + r0 + bk];
+
+                    let (c0_full, rest) = c[i * ldc..].split_at_mut(ldc);
+                    let (c1_full, rest) = rest.split_at_mut(ldc);
+                    let (c2_full, c3_full) = rest.split_at_mut(ldc);
+                    let c0 = &mut c0_full[j0..j0 + bn];
+                    let c1 = &mut c1_full[j0..j0 + bn];
+                    let c2 = &mut c2_full[j0..j0 + bn];
+                    let c3 = &mut c3_full[j0..j0 + bn];
+
+                    for r in 0..bk {
+                        let b_row = &b_pack[r * bn..(r + 1) * bn];
+                        let s0 = alpha * a0_row[r];
+                        let s1 = alpha * a1_row[r];
+                        let s2 = alpha * a2_row[r];
+                        let s3 = alpha * a3_row[r];
+                        let (bc, br) = b_row.as_chunks::<4>();
+                        let (c0c, c0r) = c0.as_chunks_mut::<4>();
+                        let (c1c, c1r) = c1.as_chunks_mut::<4>();
+                        let (c2c, c2r) = c2.as_chunks_mut::<4>();
+                        let (c3c, c3r) = c3.as_chunks_mut::<4>();
+                        for ((((bv, o0), o1), o2), o3) in bc
+                            .iter()
+                            .zip(c0c.iter_mut())
+                            .zip(c1c.iter_mut())
+                            .zip(c2c.iter_mut())
+                            .zip(c3c.iter_mut())
+                        {
+                            o0[0] += s0 * bv[0];
+                            o0[1] += s0 * bv[1];
+                            o0[2] += s0 * bv[2];
+                            o0[3] += s0 * bv[3];
+
+                            o1[0] += s1 * bv[0];
+                            o1[1] += s1 * bv[1];
+                            o1[2] += s1 * bv[2];
+                            o1[3] += s1 * bv[3];
+
+                            o2[0] += s2 * bv[0];
+                            o2[1] += s2 * bv[1];
+                            o2[2] += s2 * bv[2];
+                            o2[3] += s2 * bv[3];
+
+                            o3[0] += s3 * bv[0];
+                            o3[1] += s3 * bv[1];
+                            o3[2] += s3 * bv[2];
+                            o3[3] += s3 * bv[3];
+                        }
+                        for ((((bv, o0), o1), o2), o3) in br
+                            .iter()
+                            .zip(c0r.iter_mut())
+                            .zip(c1r.iter_mut())
+                            .zip(c2r.iter_mut())
+                            .zip(c3r.iter_mut())
+                        {
+                            *o0 += s0 * *bv;
+                            *o1 += s1 * *bv;
+                            *o2 += s2 * *bv;
+                            *o3 += s3 * *bv;
+                        }
+                    }
+                    i += 4;
+                }
+                while i < i_end {
+                    let a_row = &a[i * lda + r0..i * lda + r0 + bk];
+                    let c_row = &mut c[i * ldc + j0..i * ldc + j0 + bn];
+                    for (r, &ar) in a_row.iter().enumerate() {
+                        let s = alpha * ar;
+                        if s != 0.0 {
+                            axpy_pos_fast4(s, &b_pack[r * bn..(r + 1) * bn], c_row);
+                        }
+                    }
+                    i += 1;
+                }
+                i0 += GEMM_BM;
+            }
+            r0 += GEMM_BK;
+        }
+        j0 += GEMM_BN;
+    }
+}
+
+/// Right-looking panel-blocked partial-pivoted LU factorization (LAPACK `DGETRF`) for $n > 64$.
+fn lu_blocked_into(
+    n: usize,
+    lu: &mut [f64],
+    piv: &mut [usize],
+    parity: &mut f64,
+    piv_tol: f64,
+) -> Result<()> {
+    let mut k0 = 0usize;
+    while k0 < n {
+        let jb = (n - k0).min(PANEL_NB);
+        let k_end = k0 + jb;
+
+        // 1. Panel factorization (DGETF2) on columns k0..k_end, rows k0..n.
+        for k in k0..k_end {
+            let mut pivot_row = k;
+            let mut max_abs = lu[k * n + k].abs();
+            for r in (k + 1)..n {
+                let v = lu[r * n + k].abs();
+                if v > max_abs {
+                    max_abs = v;
+                    pivot_row = r;
+                }
+            }
+            if max_abs <= piv_tol || !max_abs.is_finite() {
+                return Err(BankdeaError::SingularMatrix {
+                    context: "LuFactorization::factorize_slice",
+                });
+            }
+            if pivot_row != k {
+                let (top, bottom) = lu.split_at_mut(pivot_row * n);
+                top[k * n..(k + 1) * n].swap_with_slice(&mut bottom[..n]);
+                piv.swap(k, pivot_row);
+                *parity = -*parity;
+            }
+            let inv_pivot = 1.0 / lu[k * n + k];
+            for i in (k + 1)..n {
+                let entry = lu[i * n + k];
+                if entry == 0.0 {
+                    continue;
+                }
+                let factor = entry * inv_pivot;
+                lu[i * n + k] = factor;
+                if k + 1 < k_end {
+                    let (upper, lower) = lu.split_at_mut(i * n);
+                    let row_k = &upper[k * n + k + 1..k * n + k_end];
+                    let row_i = &mut lower[k + 1..k_end];
+                    axpy_neg_fast4(factor, row_k, row_i);
+                }
+            }
+        }
+
+        if k_end < n {
+            let trail_n = n - k_end;
+            // 2. Triangular solve L_11 U_12 = A_12 (unit lower triangular).
+            for i in (k0 + 1)..k_end {
+                let (upper, lower) = lu.split_at_mut(i * n);
+                let (l_part, u_row_i) = lower[..n].split_at_mut(k_end);
+                for r in k0..i {
+                    let factor = l_part[r];
+                    if factor != 0.0 {
+                        let u_row_r = &upper[r * n + k_end..r * n + n];
+                        axpy_neg_fast4(factor, u_row_r, u_row_i);
+                    }
+                }
+            }
+
+            // 3. Trailing matrix update A_22 -= L_21 U_12 via cache-tiled 4-row blocked GEMM.
+            let (top_panel, bottom_rows) = lu.split_at_mut(k_end * n);
+            let u12 = &top_panel[k0 * n + k_end..];
+            let mut j0 = 0usize;
+            let mut u_pack = [0.0_f64; PANEL_NB * GEMM_BN];
+            while j0 < trail_n {
+                let bn = (trail_n - j0).min(GEMM_BN);
+                for r in 0..jb {
+                    let src = &u12[r * n + j0..r * n + j0 + bn];
+                    u_pack[r * bn..(r + 1) * bn].copy_from_slice(src);
+                }
+                let mut i = 0usize;
+                while i + 4 <= trail_n {
+                    let (r0_full, rest) = bottom_rows[i * n..].split_at_mut(n);
+                    let (r1_full, rest) = rest.split_at_mut(n);
+                    let (r2_full, r3_full) = rest.split_at_mut(n);
+                    let (l0_full, a0_full) = r0_full.split_at_mut(k_end);
+                    let (l1_full, a1_full) = r1_full.split_at_mut(k_end);
+                    let (l2_full, a2_full) = r2_full.split_at_mut(k_end);
+                    let (l3_full, a3_full) = r3_full.split_at_mut(k_end);
+                    let l0 = &l0_full[k0..k_end];
+                    let l1 = &l1_full[k0..k_end];
+                    let l2 = &l2_full[k0..k_end];
+                    let l3 = &l3_full[k0..k_end];
+                    let c0 = &mut a0_full[j0..j0 + bn];
+                    let c1 = &mut a1_full[j0..j0 + bn];
+                    let c2 = &mut a2_full[j0..j0 + bn];
+                    let c3 = &mut a3_full[j0..j0 + bn];
+
+                    for r in 0..jb {
+                        let u_row = &u_pack[r * bn..(r + 1) * bn];
+                        let s0 = l0[r];
+                        let s1 = l1[r];
+                        let s2 = l2[r];
+                        let s3 = l3[r];
+                        let (uc, ur) = u_row.as_chunks::<4>();
+                        let (c0c, c0r) = c0.as_chunks_mut::<4>();
+                        let (c1c, c1r) = c1.as_chunks_mut::<4>();
+                        let (c2c, c2r) = c2.as_chunks_mut::<4>();
+                        let (c3c, c3r) = c3.as_chunks_mut::<4>();
+                        for ((((uv, o0), o1), o2), o3) in uc
+                            .iter()
+                            .zip(c0c.iter_mut())
+                            .zip(c1c.iter_mut())
+                            .zip(c2c.iter_mut())
+                            .zip(c3c.iter_mut())
+                        {
+                            o0[0] -= s0 * uv[0];
+                            o0[1] -= s0 * uv[1];
+                            o0[2] -= s0 * uv[2];
+                            o0[3] -= s0 * uv[3];
+
+                            o1[0] -= s1 * uv[0];
+                            o1[1] -= s1 * uv[1];
+                            o1[2] -= s1 * uv[2];
+                            o1[3] -= s1 * uv[3];
+
+                            o2[0] -= s2 * uv[0];
+                            o2[1] -= s2 * uv[1];
+                            o2[2] -= s2 * uv[2];
+                            o2[3] -= s2 * uv[3];
+
+                            o3[0] -= s3 * uv[0];
+                            o3[1] -= s3 * uv[1];
+                            o3[2] -= s3 * uv[2];
+                            o3[3] -= s3 * uv[3];
+                        }
+                        for ((((uv, o0), o1), o2), o3) in ur
+                            .iter()
+                            .zip(c0r.iter_mut())
+                            .zip(c1r.iter_mut())
+                            .zip(c2r.iter_mut())
+                            .zip(c3r.iter_mut())
+                        {
+                            *o0 -= s0 * *uv;
+                            *o1 -= s1 * *uv;
+                            *o2 -= s2 * *uv;
+                            *o3 -= s3 * *uv;
+                        }
+                    }
+                    i += 4;
+                }
+                while i < trail_n {
+                    let (l_full, a_full) = bottom_rows[i * n..(i + 1) * n].split_at_mut(k_end);
+                    let l_row = &l_full[k0..k_end];
+                    let c_row = &mut a_full[j0..j0 + bn];
+                    for (r, &lr) in l_row.iter().enumerate() {
+                        if lr != 0.0 {
+                            axpy_neg_fast4(lr, &u_pack[r * bn..(r + 1) * bn], c_row);
+                        }
+                    }
+                    i += 1;
+                }
+                j0 += GEMM_BN;
+            }
+        }
+        k0 = k_end;
+    }
+    Ok(())
+}
+
+/// Right-looking panel-blocked Cholesky factorization (LAPACK `DPOTRF`, zero extra allocations)
+/// for symmetric positive-definite matrices with $n > 64$.
+fn cholesky_blocked_into(n: usize, a_data: &[f64], lower: &mut [f64]) -> Result<()> {
+    // Initialize lower triangle of `lower` with exact symmetrized entries of A.
+    for i in 0..n {
+        let row_off = i * n;
+        for j in 0..=i {
+            lower[row_off + j] = 0.5 * (a_data[row_off + j] + a_data[j * n + i]);
+        }
+    }
+
+    let mut k0 = 0usize;
+    while k0 < n {
+        let jb = (n - k0).min(PANEL_NB);
+        let k_end = k0 + jb;
+
+        // 1. Unblocked Cholesky on diagonal block L_11 (k0..k_end).
+        for i in k0..k_end {
+            let i_off = i * n;
+            for j in k0..=i {
+                let sum = if j > k0 {
+                    dot_fast4(&lower[i_off + k0..i_off + j], &lower[j * n + k0..j * n + j])
+                } else {
+                    0.0
+                };
+                let diff = lower[i_off + j] - sum;
+                if i == j {
+                    if diff <= 0.0 || !diff.is_finite() {
+                        return Err(BankdeaError::SingularMatrix {
+                            context: "CholeskyFactorization::factorize non-PD",
+                        });
+                    }
+                    lower[i_off + i] = diff.sqrt();
+                } else {
+                    let diag = lower[j * n + j];
+                    if diag == 0.0 || !diag.is_finite() {
+                        return Err(BankdeaError::SingularMatrix {
+                            context: "CholeskyFactorization::factorize zero diagonal",
+                        });
+                    }
+                    lower[i_off + j] = diff / diag;
+                }
+            }
+        }
+
+        if k_end < n {
+            // 2. Triangular solve L_21 L_11^T = A_21 for rows i in k_end..n.
+            let (top_block, bottom_block) = lower.split_at_mut(k_end * n);
+            let trail_n = n - k_end;
+            for i in 0..trail_n {
+                let row_i = &mut bottom_block[i * n + k0..i * n + k_end];
+                for j in 0..jb {
+                    let l11_row = &top_block[(k0 + j) * n + k0..(k0 + j) * n + k0 + j + 1];
+                    let corr = if j > 0 {
+                        dot_fast4(&row_i[..j], &l11_row[..j])
+                    } else {
+                        0.0
+                    };
+                    let diag = l11_row[j];
+                    if diag == 0.0 || !diag.is_finite() {
+                        return Err(BankdeaError::SingularMatrix {
+                            context: "CholeskyFactorization::factorize zero diagonal",
+                        });
+                    }
+                    row_i[j] = (row_i[j] - corr) / diag;
+                }
+            }
+
+            // 3. Trailing symmetric rank-jb update: A_22 -= L_21 L_21^T (4x4 register-blocked SYRK).
+            let mut ii = 0usize;
+            while ii < trail_n {
+                let i_end = (ii + 4).min(trail_n);
+                let mut jj = 0usize;
+                while jj <= ii {
+                    let j_end = (jj + 4).min(trail_n);
+                    if i_end - ii == 4 && j_end - jj == 4 && jj < ii {
+                        // Full 4x4 strictly lower-triangular tile: 16 dot products from 8 contiguous slices.
+                        let l_i0 = &bottom_block[ii * n + k0..ii * n + k_end];
+                        let l_i1 = &bottom_block[(ii + 1) * n + k0..(ii + 1) * n + k_end];
+                        let l_i2 = &bottom_block[(ii + 2) * n + k0..(ii + 2) * n + k_end];
+                        let l_i3 = &bottom_block[(ii + 3) * n + k0..(ii + 3) * n + k_end];
+                        let l_j0 = &bottom_block[jj * n + k0..jj * n + k_end];
+                        let l_j1 = &bottom_block[(jj + 1) * n + k0..(jj + 1) * n + k_end];
+                        let l_j2 = &bottom_block[(jj + 2) * n + k0..(jj + 2) * n + k_end];
+                        let l_j3 = &bottom_block[(jj + 3) * n + k0..(jj + 3) * n + k_end];
+
+                        let mut d = [[0.0_f64; 4]; 4];
+                        let li = [l_i0, l_i1, l_i2, l_i3];
+                        let lj = [l_j0, l_j1, l_j2, l_j3];
+                        for r in 0..jb {
+                            let a0 = li[0][r];
+                            let a1 = li[1][r];
+                            let a2 = li[2][r];
+                            let a3 = li[3][r];
+                            let b0 = lj[0][r];
+                            let b1 = lj[1][r];
+                            let b2 = lj[2][r];
+                            let b3 = lj[3][r];
+                            d[0][0] += a0 * b0;
+                            d[0][1] += a0 * b1;
+                            d[0][2] += a0 * b2;
+                            d[0][3] += a0 * b3;
+                            d[1][0] += a1 * b0;
+                            d[1][1] += a1 * b1;
+                            d[1][2] += a1 * b2;
+                            d[1][3] += a1 * b3;
+                            d[2][0] += a2 * b0;
+                            d[2][1] += a2 * b1;
+                            d[2][2] += a2 * b2;
+                            d[2][3] += a2 * b3;
+                            d[3][0] += a3 * b0;
+                            d[3][1] += a3 * b1;
+                            d[3][2] += a3 * b2;
+                            d[3][3] += a3 * b3;
+                        }
+                        for di in 0..4 {
+                            let dst = &mut bottom_block[(ii + di) * n + k_end + jj..];
+                            dst[0] -= d[di][0];
+                            dst[1] -= d[di][1];
+                            dst[2] -= d[di][2];
+                            dst[3] -= d[di][3];
+                        }
+                    } else {
+                        for i in ii..i_end {
+                            let j_lim = j_end.min(i + 1);
+                            for j in jj..j_lim {
+                                let prod = dot_fast4(
+                                    &bottom_block[i * n + k0..i * n + k_end],
+                                    &bottom_block[j * n + k0..j * n + k_end],
+                                );
+                                bottom_block[i * n + k_end + j] -= prod;
+                            }
+                        }
+                    }
+                    jj += 4;
+                }
+                ii += 4;
+            }
+        }
+        k0 = k_end;
+    }
+    Ok(())
+}
+
 /// 4x-unrolled scaled copy $\text{dst} \leftarrow \alpha \cdot \text{src}$.
 #[inline(always)]
 pub(crate) fn scale_copy_fast4(alpha: f64, src: &[f64], dst: &mut [f64]) {
@@ -863,12 +1458,14 @@ pub fn log_sum_exp(values: &[f64]) -> Result<f64> {
     Ok(max_val + (sum + comp).ln())
 }
 
-/// Log-space geometric mean $\exp(\frac{1}{n} \sum \ln x_i)$ for strictly positive values.
+/// Log-space geometric mean $\exp(\frac{1}{n} \sum \ln x_i)$ for strictly positive values
+/// (zero heap allocations, Neumaier-compensated log sum).
 pub fn geometric_mean(values: &[f64]) -> Result<f64> {
     if values.is_empty() {
         return Err(BankdeaError::EmptyDataset);
     }
-    let mut logs = Vec::with_capacity(values.len());
+    let mut sum = 0.0_f64;
+    let mut comp = 0.0_f64;
     for (i, &v) in values.iter().enumerate() {
         if !v.is_finite() {
             return Err(BankdeaError::NonFiniteValue {
@@ -883,9 +1480,16 @@ pub fn geometric_mean(values: &[f64]) -> Result<f64> {
                 kind: "geometric_mean value",
             });
         }
-        logs.push(v.ln());
+        let lv = v.ln();
+        let t = sum + lv;
+        if sum.abs() >= lv.abs() {
+            comp += (sum - t) + lv;
+        } else {
+            comp += (lv - t) + sum;
+        }
+        sum = t;
     }
-    Ok((kahan_sum(&logs) / (values.len() as f64)).exp())
+    Ok(((sum + comp) / (values.len() as f64)).exp())
 }
 
 /// Hyndman–Fan Type 7 quantile matching R's `quantile(x, probs = p, type = 7)`.
@@ -1311,49 +1915,277 @@ impl QrFactorization {
         reflector_offsets.push(0);
         let mut cur_off = 0usize;
 
-        for k in 0..n {
-            let len_k = m - k;
-            let next_off = cur_off + len_k;
-            reflector_offsets.push(next_off);
+        if m > BLOCK_THRESHOLD && n > BLOCK_THRESHOLD {
+            // Blocked Compact-WY Householder QR (LAPACK DGEQRF / Schreiber & Van Loan 1989).
+            let mut t_mat = [0.0_f64; PANEL_NB * PANEL_NB];
+            let mut z_vec = [0.0_f64; PANEL_NB];
+            let mut w_mat = vec![0.0_f64; PANEL_NB * n];
+            let mut tw_mat = vec![0.0_f64; PANEL_NB * n];
 
-            let col_k = &cols[k * m + k..(k + 1) * m];
-            let norm_x = slice_l2_norm(col_k);
-            let col_rank_tol = (1e-12 * orig_col_norms[k]).max(f64::MIN_POSITIVE);
-            if norm_x <= col_rank_tol || !norm_x.is_finite() {
-                return Err(BankdeaError::SingularMatrix {
-                    context: "QrFactorization::factorize rank deficient",
-                });
+            let mut k0 = 0usize;
+            while k0 < n {
+                let jb = (n - k0).min(PANEL_NB);
+                let k_end = k0 + jb;
+                let mut ref_active = [false; PANEL_NB];
+
+                // 1. Panel QR (DGEQR2) on columns k0..k_end.
+                for (r, active_flag) in ref_active.iter_mut().enumerate().take(jb) {
+                    let k = k0 + r;
+                    let len_k = m - k;
+                    let next_off = cur_off + len_k;
+                    reflector_offsets.push(next_off);
+
+                    let col_k = &cols[k * m + k..(k + 1) * m];
+                    let norm_x = slice_l2_norm(col_k);
+                    let col_rank_tol = (1e-12 * orig_col_norms[k]).max(f64::MIN_POSITIVE);
+                    if norm_x <= col_rank_tol || !norm_x.is_finite() {
+                        return Err(BankdeaError::SingularMatrix {
+                            context: "QrFactorization::factorize rank deficient",
+                        });
+                    }
+                    let x0 = col_k[0];
+                    let alpha = if x0 >= 0.0 { -norm_x } else { norm_x };
+                    let u = &mut reflector_data[cur_off..next_off];
+                    u.copy_from_slice(col_k);
+                    u[0] -= alpha;
+                    let norm_u = slice_l2_norm(u);
+                    if norm_u <= f64::MIN_POSITIVE {
+                        cols[k * m + k] = x0;
+                        u.fill(0.0);
+                        cur_off = next_off;
+                        continue;
+                    }
+                    *active_flag = true;
+                    let inv_norm_u = 1.0 / norm_u;
+                    for ui in u.iter_mut() {
+                        *ui *= inv_norm_u;
+                    }
+
+                    cols[k * m + k] = alpha;
+                    cols[k * m + k + 1..(k + 1) * m].fill(0.0);
+
+                    let u_ref = &reflector_data[cur_off..next_off];
+                    for j in (k + 1)..k_end {
+                        let sub = &mut cols[j * m + k..(j + 1) * m];
+                        let dot = dot_fast4(u_ref, sub);
+                        axpy_neg_fast4(2.0 * dot, u_ref, sub);
+                    }
+                    cur_off = next_off;
+                }
+
+                // 2. Apply Compact-WY block reflector Q_panel^T = I - V T^T V^T to trailing columns k_end..n.
+                if k_end < n {
+                    let trail_n = n - k_end;
+                    t_mat.fill(0.0);
+                    // Build upper-triangular T (jb x jb) where H_0..H_{jb-1} = I - V T V^T.
+                    for r in 0..jb {
+                        if !ref_active[r] {
+                            continue;
+                        }
+                        t_mat[r * PANEL_NB + r] = 2.0;
+                        let u_r = &reflector_data
+                            [reflector_offsets[k0 + r]..reflector_offsets[k0 + r + 1]];
+                        for p in 0..r {
+                            if !ref_active[p] {
+                                z_vec[p] = 0.0;
+                                continue;
+                            }
+                            let u_p = &reflector_data
+                                [reflector_offsets[k0 + p]..reflector_offsets[k0 + p + 1]];
+                            // u_p starts at row (k0 + p), u_r starts at row (k0 + r).
+                            z_vec[p] = dot_fast4(&u_p[(r - p)..], u_r);
+                        }
+                        for i in 0..r {
+                            let mut acc = 0.0_f64;
+                            for p in i..r {
+                                acc += t_mat[i * PANEL_NB + p] * z_vec[p];
+                            }
+                            t_mat[i * PANEL_NB + r] = -2.0 * acc;
+                        }
+                    }
+
+                    // Step 2a: W = V^T C (jb x trail_n), stored row-major in w_mat[r * trail_n + c].
+                    for r in 0..jb {
+                        let w_row = &mut w_mat[r * trail_n..(r + 1) * trail_n];
+                        if !ref_active[r] {
+                            w_row.fill(0.0);
+                            continue;
+                        }
+                        let k = k0 + r;
+                        let u_r = &reflector_data[reflector_offsets[k]..reflector_offsets[k + 1]];
+                        let mut c_idx = 0usize;
+                        while c_idx + 4 <= trail_n {
+                            let j0 = k_end + c_idx;
+                            let s0 = &cols[j0 * m + k..(j0 + 1) * m];
+                            let s1 = &cols[(j0 + 1) * m + k..(j0 + 2) * m];
+                            let s2 = &cols[(j0 + 2) * m + k..(j0 + 3) * m];
+                            let s3 = &cols[(j0 + 3) * m + k..(j0 + 4) * m];
+                            let mut d0 = 0.0_f64;
+                            let mut d1 = 0.0_f64;
+                            let mut d2 = 0.0_f64;
+                            let mut d3 = 0.0_f64;
+                            for idx in 0..u_r.len() {
+                                let ur = u_r[idx];
+                                d0 += ur * s0[idx];
+                                d1 += ur * s1[idx];
+                                d2 += ur * s2[idx];
+                                d3 += ur * s3[idx];
+                            }
+                            w_row[c_idx] = d0;
+                            w_row[c_idx + 1] = d1;
+                            w_row[c_idx + 2] = d2;
+                            w_row[c_idx + 3] = d3;
+                            c_idx += 4;
+                        }
+                        while c_idx < trail_n {
+                            let j = k_end + c_idx;
+                            w_row[c_idx] = dot_fast4(u_r, &cols[j * m + k..(j + 1) * m]);
+                            c_idx += 1;
+                        }
+                    }
+
+                    // Step 2b: TW = T^T W (lower-triangular multiply, jb x trail_n).
+                    for r in 0..jb {
+                        let tw_row = &mut tw_mat[r * trail_n..(r + 1) * trail_n];
+                        tw_row.fill(0.0);
+                        for i in 0..=r {
+                            let tir = t_mat[i * PANEL_NB + r];
+                            if tir != 0.0 {
+                                axpy_pos_fast4(tir, &w_mat[i * trail_n..(i + 1) * trail_n], tw_row);
+                            }
+                        }
+                    }
+
+                    // Step 2c: C -= V * TW (4-column register-blocked trailing update).
+                    let mut c_idx = 0usize;
+                    while c_idx + 4 <= trail_n {
+                        let j0 = k_end + c_idx;
+                        let (c0_full, rest) = cols[j0 * m..].split_at_mut(m);
+                        let (c1_full, rest) = rest.split_at_mut(m);
+                        let (c2_full, c3_full) = rest.split_at_mut(m);
+                        for r in 0..jb {
+                            if !ref_active[r] {
+                                continue;
+                            }
+                            let k = k0 + r;
+                            let u_r =
+                                &reflector_data[reflector_offsets[k]..reflector_offsets[k + 1]];
+                            let tw_row = &tw_mat[r * trail_n..(r + 1) * trail_n];
+                            let w0 = tw_row[c_idx];
+                            let w1 = tw_row[c_idx + 1];
+                            let w2 = tw_row[c_idx + 2];
+                            let w3 = tw_row[c_idx + 3];
+                            let (uc, ur) = u_r.as_chunks::<4>();
+                            let (o0c, o0r) = c0_full[k..m].as_chunks_mut::<4>();
+                            let (o1c, o1r) = c1_full[k..m].as_chunks_mut::<4>();
+                            let (o2c, o2r) = c2_full[k..m].as_chunks_mut::<4>();
+                            let (o3c, o3r) = c3_full[k..m].as_chunks_mut::<4>();
+                            for ((((uv, a0), a1), a2), a3) in uc
+                                .iter()
+                                .zip(o0c.iter_mut())
+                                .zip(o1c.iter_mut())
+                                .zip(o2c.iter_mut())
+                                .zip(o3c.iter_mut())
+                            {
+                                a0[0] -= w0 * uv[0];
+                                a0[1] -= w0 * uv[1];
+                                a0[2] -= w0 * uv[2];
+                                a0[3] -= w0 * uv[3];
+
+                                a1[0] -= w1 * uv[0];
+                                a1[1] -= w1 * uv[1];
+                                a1[2] -= w1 * uv[2];
+                                a1[3] -= w1 * uv[3];
+
+                                a2[0] -= w2 * uv[0];
+                                a2[1] -= w2 * uv[1];
+                                a2[2] -= w2 * uv[2];
+                                a2[3] -= w2 * uv[3];
+
+                                a3[0] -= w3 * uv[0];
+                                a3[1] -= w3 * uv[1];
+                                a3[2] -= w3 * uv[2];
+                                a3[3] -= w3 * uv[3];
+                            }
+                            for ((((uv, a0), a1), a2), a3) in ur
+                                .iter()
+                                .zip(o0r.iter_mut())
+                                .zip(o1r.iter_mut())
+                                .zip(o2r.iter_mut())
+                                .zip(o3r.iter_mut())
+                            {
+                                *a0 -= w0 * *uv;
+                                *a1 -= w1 * *uv;
+                                *a2 -= w2 * *uv;
+                                *a3 -= w3 * *uv;
+                            }
+                        }
+                        c_idx += 4;
+                    }
+                    while c_idx < trail_n {
+                        let j = k_end + c_idx;
+                        for r in 0..jb {
+                            if !ref_active[r] {
+                                continue;
+                            }
+                            let k = k0 + r;
+                            let w = tw_mat[r * trail_n + c_idx];
+                            if w != 0.0 {
+                                let u_r =
+                                    &reflector_data[reflector_offsets[k]..reflector_offsets[k + 1]];
+                                axpy_neg_fast4(w, u_r, &mut cols[j * m + k..(j + 1) * m]);
+                            }
+                        }
+                        c_idx += 1;
+                    }
+                }
+                k0 = k_end;
             }
-            let x0 = col_k[0];
-            let alpha = if x0 >= 0.0 { -norm_x } else { norm_x };
-            let u = &mut reflector_data[cur_off..next_off];
-            u.copy_from_slice(col_k);
-            u[0] -= alpha;
-            let norm_u = slice_l2_norm(u);
-            if norm_u <= f64::MIN_POSITIVE {
-                // Already zero below diagonal.
-                cols[k * m + k] = x0;
-                u.fill(0.0);
+        } else {
+            for k in 0..n {
+                let len_k = m - k;
+                let next_off = cur_off + len_k;
+                reflector_offsets.push(next_off);
+
+                let col_k = &cols[k * m + k..(k + 1) * m];
+                let norm_x = slice_l2_norm(col_k);
+                let col_rank_tol = (1e-12 * orig_col_norms[k]).max(f64::MIN_POSITIVE);
+                if norm_x <= col_rank_tol || !norm_x.is_finite() {
+                    return Err(BankdeaError::SingularMatrix {
+                        context: "QrFactorization::factorize rank deficient",
+                    });
+                }
+                let x0 = col_k[0];
+                let alpha = if x0 >= 0.0 { -norm_x } else { norm_x };
+                let u = &mut reflector_data[cur_off..next_off];
+                u.copy_from_slice(col_k);
+                u[0] -= alpha;
+                let norm_u = slice_l2_norm(u);
+                if norm_u <= f64::MIN_POSITIVE {
+                    // Already zero below diagonal.
+                    cols[k * m + k] = x0;
+                    u.fill(0.0);
+                    cur_off = next_off;
+                    continue;
+                }
+                let inv_norm_u = 1.0 / norm_u;
+                for ui in u.iter_mut() {
+                    *ui *= inv_norm_u;
+                }
+
+                cols[k * m + k] = alpha;
+                cols[k * m + k + 1..(k + 1) * m].fill(0.0);
+
+                let u_ref = &reflector_data[cur_off..next_off];
+                // Apply H_k = I - 2 u u^T to trailing columns j = (k+1)..n.
+                for j in (k + 1)..n {
+                    let sub = &mut cols[j * m + k..(j + 1) * m];
+                    let dot = dot_kahan(u_ref, sub)?;
+                    let two_w = 2.0 * dot;
+                    axpy_neg_fast4(two_w, u_ref, sub);
+                }
                 cur_off = next_off;
-                continue;
             }
-            let inv_norm_u = 1.0 / norm_u;
-            for ui in u.iter_mut() {
-                *ui *= inv_norm_u;
-            }
-
-            cols[k * m + k] = alpha;
-            cols[k * m + k + 1..(k + 1) * m].fill(0.0);
-
-            let u_ref = &reflector_data[cur_off..next_off];
-            // Apply H_k = I - 2 u u^T to trailing columns j = (k+1)..n.
-            for j in (k + 1)..n {
-                let sub = &mut cols[j * m + k..(j + 1) * m];
-                let dot = dot_kahan(u_ref, sub)?;
-                let two_w = 2.0 * dot;
-                axpy_neg_fast4(two_w, u_ref, sub);
-            }
-            cur_off = next_off;
         }
 
         let mut r_upper = vec![0.0_f64; n * n];
