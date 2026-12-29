@@ -4,11 +4,15 @@
 
 use crate::data::DeaDataset;
 use crate::error::{BankdeaError, Result};
-use crate::linalg::{f_dist_sf, geometric_mean, kahan_sum, WelfordAccumulator};
+use crate::linalg::{
+    dot_fast4, dot_small, f_dist_sf, geometric_mean, kahan_sum, WelfordAccumulator,
+};
 use crate::rng::Xoshiro256StarStar;
 use crate::simplex::{
-    ConstraintSense, DeaAnalyticBasis, LpProblem, LpSense, LpStatus, SimplexConfig, SimplexSolver,
-    StandardSimplexWorkspace, ACTIVE_CAP,
+    ftran_from_inv_b, init_dea_basis_inv_and_xb, rebuild_inv_b_from_lu,
+    sherman_morrison_update_inv_b, vec_inf_norm, ConstraintSense, DeaAnalyticBasis, LpProblem,
+    LpSense, LpStatus, SimplexConfig, SimplexScratch, SimplexSolver, StandardSimplexWorkspace,
+    ACTIVE_CAP,
 };
 
 /// Radial projection orientation of a DEA model.
@@ -1145,6 +1149,1376 @@ impl ScaledStage2Template {
     }
 }
 
+/// Exact Dulá (2011) Frontier-Hull DEA workspace for self-evaluated and radially scaled
+/// Stage 1 batches (`SW98`, `SW02`, `SW07 Alg #2 L1`, and self-DEA).
+///
+/// Exploits the exact radial-scaling identity:
+/// - Input: $\theta^*(X_{\text{eval}}[i], Y_i; X_{\text{ref}}, Y) = r_i \, \theta^*(X_{\text{ref}}[i], Y_i; X_{\text{ref}}, Y)$
+/// - Output: $\phi^*(X_i, Y_{\text{eval}}[i]; X, Y_{\text{ref}}) = r_i \, \phi^*(X_i, Y_{\text{ref}}[i]; X, Y_{\text{ref}})$
+///
+/// Compresses the reference frontier to an L1d-resident exact superset $F$ of extreme points
+/// (`|F| ~ 110-210` for `N = 1,000, m = 3, s = 3`), drops strictly interior DMUs in Pass 1,
+/// and certifies dominated DMUs in Pass 2 via dual-feasibility checks over only newly added
+/// hull columns (zero pivots on most DMUs). Automatically falls back to
+/// [`BootstrapDeaWorkspace`] on any numerical edge case or when `p > 32`.
+pub(crate) struct HullDeaWorkspace {
+    n: usize,
+    m: usize,
+    s: usize,
+    p: usize,
+    n_fixed: usize,
+    col_radial: usize,
+    slack_in_start: usize,
+    slack_out_start: usize,
+    rts_slack_col: Option<usize>,
+    orientation: Orientation,
+    rts: ReturnsToScale,
+    has_rts_row: bool,
+    initialized: bool,
+    in_max: Vec<f64>,
+    out_max: Vec<f64>,
+    in_inv: Vec<f64>,
+    out_inv: Vec<f64>,
+    scaled_x: Vec<f64>,
+    scaled_y: Vec<f64>,
+    hull_cap: usize,
+    hull_len: usize,
+    hull_dmu: Vec<usize>,
+    in_hull: Vec<bool>,
+    orig_to_slot: Vec<usize>,
+    hull_cols: Vec<f64>,
+    hull_rows: Vec<f64>,
+    hull_inv_norm: Vec<f64>,
+    hull_max_inv_norm: f64,
+    fixed_cols: Vec<f64>,
+    c_fixed: Vec<f64>,
+    b_local: Vec<f64>,
+    basis: Vec<usize>,
+    is_basic: Vec<bool>,
+    p1_score: Vec<f64>,
+    p1_f_len: Vec<usize>,
+    p1_pi: Vec<f64>,
+    p1_basis: Vec<usize>,
+    scratch: SimplexScratch,
+    fallback: BootstrapDeaWorkspace,
+    config: SimplexConfig,
+}
+
+impl HullDeaWorkspace {
+    pub(crate) fn new(
+        n: usize,
+        m: usize,
+        s: usize,
+        orientation: Orientation,
+        rts: ReturnsToScale,
+        simplex_config: &SimplexConfig,
+        frontier_seed_cols: &[usize],
+    ) -> Result<Self> {
+        let has_rts_row = rts != ReturnsToScale::Crs;
+        let has_rts_slack = matches!(rts, ReturnsToScale::Nirs | ReturnsToScale::Ndrs);
+        let p = m + s + usize::from(has_rts_row);
+        let n_fixed = 1 + m + s + usize::from(has_rts_slack);
+        let col_radial = n;
+        let slack_in_start = n + 1;
+        let slack_out_start = slack_in_start + m;
+        let rts_slack_col = has_rts_slack.then_some(slack_out_start + s);
+
+        let mut fixed_cols = vec![0.0_f64; n_fixed * p];
+        for r in 0..m {
+            fixed_cols[(1 + r) * p + r] = 1.0;
+        }
+        for k in 0..s {
+            fixed_cols[(1 + m + k) * p + m + k] = -1.0;
+        }
+        if has_rts_slack {
+            fixed_cols[(1 + m + s) * p + m + s] = match rts {
+                ReturnsToScale::Nirs => 1.0,
+                ReturnsToScale::Ndrs => -1.0,
+                ReturnsToScale::Crs | ReturnsToScale::Vrs => 0.0,
+            };
+        }
+
+        let mut c_fixed = vec![0.0_f64; n_fixed];
+        c_fixed[0] = match orientation {
+            Orientation::Input => 1.0,
+            Orientation::Output => -1.0,
+        };
+
+        let hull_cap = n.clamp(8, 256).next_multiple_of(8);
+        // Ensure row stride is never a multiple of 4 KiB (512 f64) to avoid L1d cache set aliasing.
+        let hull_cap = if hull_cap % 64 == 0 {
+            hull_cap + 8
+        } else {
+            hull_cap
+        };
+        let mut hull_cols = vec![0.0_f64; hull_cap * p];
+        let mut hull_rows = vec![0.0_f64; p * hull_cap];
+        if has_rts_row {
+            for slot in 0..hull_cap {
+                hull_cols[slot * p + m + s] = 1.0;
+            }
+            for v in &mut hull_rows[(m + s) * hull_cap..(m + s + 1) * hull_cap] {
+                *v = 1.0;
+            }
+        }
+
+        let fallback = BootstrapDeaWorkspace::new(
+            n,
+            m,
+            s,
+            orientation,
+            rts,
+            simplex_config,
+            frontier_seed_cols,
+        )?;
+
+        Ok(Self {
+            n,
+            m,
+            s,
+            p,
+            n_fixed,
+            col_radial,
+            slack_in_start,
+            slack_out_start,
+            rts_slack_col,
+            orientation,
+            rts,
+            has_rts_row,
+            initialized: false,
+            in_max: vec![0.0_f64; m],
+            out_max: vec![0.0_f64; s],
+            in_inv: vec![1.0_f64; m],
+            out_inv: vec![1.0_f64; s],
+            scaled_x: vec![0.0_f64; n * m],
+            scaled_y: vec![0.0_f64; n * s],
+            hull_cap,
+            hull_len: 0,
+            hull_dmu: vec![0usize; hull_cap],
+            in_hull: vec![false; n],
+            orig_to_slot: vec![usize::MAX; n],
+            hull_cols,
+            hull_rows,
+            hull_inv_norm: vec![1.0_f64; hull_cap],
+            hull_max_inv_norm: 1.0,
+            fixed_cols,
+            c_fixed,
+            b_local: vec![0.0_f64; p],
+            basis: vec![0usize; p],
+            is_basic: vec![false; n + n_fixed],
+            p1_score: vec![f64::NAN; n],
+            p1_f_len: vec![0usize; n],
+            p1_pi: vec![0.0_f64; n * p],
+            p1_basis: vec![0usize; n * p],
+            scratch: SimplexScratch::new(p),
+            fallback,
+            config: simplex_config.clone(),
+        })
+    }
+
+    fn grow_hull_cap(&mut self) {
+        let old_cap = self.hull_cap;
+        let max_cap = self.n.next_multiple_of(8).max(old_cap + 8);
+        let mut new_cap = (old_cap * 2).min(max_cap).next_multiple_of(8);
+        if new_cap % 64 == 0 {
+            new_cap += 8;
+        }
+        if new_cap <= old_cap {
+            return;
+        }
+        let p = self.p;
+        self.hull_dmu.resize(new_cap, 0);
+        self.hull_cols.resize(new_cap * p, 0.0);
+        self.hull_inv_norm.resize(new_cap, 1.0);
+        let mut new_rows = vec![0.0_f64; p * new_cap];
+        for r in 0..p {
+            let src = &self.hull_rows[r * old_cap..r * old_cap + self.hull_len];
+            let dst = &mut new_rows[r * new_cap..r * new_cap + self.hull_len];
+            dst.copy_from_slice(src);
+        }
+        if self.has_rts_row {
+            let rts_row = self.m + self.s;
+            for slot in self.hull_len..new_cap {
+                self.hull_cols[slot * p + rts_row] = 1.0;
+            }
+            for v in &mut new_rows[rts_row * new_cap + self.hull_len..(rts_row + 1) * new_cap] {
+                *v = 1.0;
+            }
+        }
+        self.hull_rows = new_rows;
+        self.hull_cap = new_cap;
+    }
+
+    #[inline(always)]
+    fn write_hull_slot(&mut self, slot: usize, dmu: usize) {
+        let m = self.m;
+        let s = self.s;
+        let p = self.p;
+        let cap = self.hull_cap;
+        let xr = &self.scaled_x[dmu * m..(dmu + 1) * m];
+        let yr = &self.scaled_y[dmu * s..(dmu + 1) * s];
+        let col_off = slot * p;
+        let mut sq = 0.0_f64;
+        for r in 0..m {
+            let v = xr[r];
+            self.hull_cols[col_off + r] = v;
+            self.hull_rows[r * cap + slot] = v;
+            sq += v * v;
+        }
+        for k in 0..s {
+            let v = yr[k];
+            self.hull_cols[col_off + m + k] = v;
+            self.hull_rows[(m + k) * cap + slot] = v;
+            sq += v * v;
+        }
+        if self.has_rts_row {
+            self.hull_cols[col_off + m + s] = 1.0;
+            self.hull_rows[(m + s) * cap + slot] = 1.0;
+            sq += 1.0;
+        }
+        let inv = if sq > 1e-24 { 1.0 / sq.sqrt() } else { 1.0 };
+        self.hull_inv_norm[slot] = inv;
+        if inv > self.hull_max_inv_norm {
+            self.hull_max_inv_norm = inv;
+        }
+    }
+
+    #[inline(always)]
+    fn hull_col_slice(&self, col: usize) -> &[f64] {
+        if col < self.n {
+            let off = col * self.p;
+            &self.hull_cols[off..off + self.p]
+        } else {
+            let off = (col - self.n) * self.p;
+            &self.fixed_cols[off..off + self.p]
+        }
+    }
+
+    #[inline(always)]
+    fn hull_cost(&self, col: usize) -> f64 {
+        if col < self.n {
+            0.0
+        } else {
+            self.c_fixed[col - self.n]
+        }
+    }
+
+    fn factorize_hull_basis(&mut self) -> bool {
+        let p = self.p;
+        let n = self.n;
+        for k in 0..p {
+            let col_idx = self.basis[k];
+            let col = if col_idx < n {
+                &self.hull_cols[col_idx * p..(col_idx + 1) * p]
+            } else {
+                let f = col_idx - n;
+                &self.fixed_cols[f * p..(f + 1) * p]
+            };
+            for (r, &v) in col.iter().enumerate().take(p) {
+                self.scratch.b_mat[r * p + k] = v;
+            }
+        }
+        self.scratch
+            .lu
+            .factorize_slice_into(p, &self.scratch.b_mat)
+            .is_ok()
+    }
+
+    #[inline]
+    fn btran_hull(&mut self) {
+        let p = self.p;
+        let col_radial = self.col_radial;
+        for k in 0..p {
+            if self.basis[k] == col_radial {
+                let ck = self.c_fixed[0];
+                let row = &self.scratch.inv_b[k * p..(k + 1) * p];
+                if ck == 1.0 {
+                    self.scratch.pi[..p].copy_from_slice(row);
+                } else if ck == -1.0 {
+                    for (dst, &src) in self.scratch.pi[..p].iter_mut().zip(row.iter()) {
+                        *dst = -src;
+                    }
+                } else {
+                    for (dst, &src) in self.scratch.pi[..p].iter_mut().zip(row.iter()) {
+                        *dst = ck * src;
+                    }
+                }
+                return;
+            }
+        }
+        self.scratch.pi[..p].fill(0.0);
+    }
+
+    #[inline]
+    fn price_hull_normalized(&self, n_lam: usize, opt_tol: f64) -> Option<usize> {
+        // Zero-gather hybrid pricing:
+        // - Exact Goldfarb-Reid steepest-edge (1 / sqrt(1 + ||B^-1 e_r||^2)) for the <= 8 fixed
+        //   slack/radial columns (eliminates slack ping-pong in small-DMU bases at ~20 ns cost).
+        // - L1d-resident 8-wide branchless-max-gated SIMD normalized pricing for lambda columns.
+        // Optimality is exact: returns None iff every column satisfies rc >= -opt_tol.
+        let p = self.p;
+        let cap = self.hull_cap;
+        let n = self.n;
+        let pi = &self.scratch.pi[..p];
+        let inv_b = &self.scratch.inv_b[..p * p];
+        let p_scan = if self.has_rts_row { p - 1 } else { p };
+        let pi_rts = if self.has_rts_row { pi[p - 1] } else { 0.0 };
+        let thresh_min = opt_tol - pi_rts;
+        let max_inv = self.hull_max_inv_norm.max(1e-12);
+        let inv_max_inv = 1.0 / max_inv;
+        let mut best = 0.0_f64;
+        let mut best_j: Option<usize> = None;
+
+        // Score the <= 8 fixed columns first with exact ||B^-1 a_f||_2.
+        let neg_tol = -opt_tol;
+        for f in 0..self.n_fixed {
+            let col = n + f;
+            if !self.is_basic[col] {
+                let a = &self.fixed_cols[f * p..(f + 1) * p];
+                let val = self.c_fixed[f] - dot_fast4(pi, a);
+                if val < neg_tol {
+                    let d_sq = if f >= 1 && f <= self.m + self.s {
+                        let r = f - 1;
+                        let mut ssq = 0.0_f64;
+                        for k in 0..p {
+                            let v = inv_b[k * p + r];
+                            ssq += v * v;
+                        }
+                        ssq
+                    } else {
+                        let mut ssq = 0.0_f64;
+                        for i in 0..p {
+                            let di = dot_fast4(&inv_b[i * p..(i + 1) * p], a);
+                            ssq += di * di;
+                        }
+                        ssq
+                    };
+                    let sc = val / (1.0 + d_sq).sqrt();
+                    if sc < best {
+                        best = sc;
+                        best_j = Some(col);
+                    }
+                }
+            }
+        }
+
+        let mut gate = if best < 0.0 {
+            opt_tol.max((-best) * inv_max_inv * (1.0 - 1e-12)) - pi_rts
+        } else {
+            thresh_min
+        };
+        let n8 = (n_lam / 8) * 8;
+        let inv_norm = &self.hull_inv_norm;
+
+        // Invariant: gate >= thresh_min = opt_tol - pi_rts at all times, so $dl > gate
+        // strictly implies $dl > thresh_min and rejects NaN automatically.
+        macro_rules! check_lam {
+            ($col:expr, $dl:expr) => {
+                if $dl > gate && !self.is_basic[$col] {
+                    let sc = -($dl + pi_rts) * inv_norm[$col];
+                    if sc < best {
+                        best = sc;
+                        best_j = Some($col);
+                        gate = opt_tol.max((-best) * inv_max_inv * (1.0 - 1e-12)) - pi_rts;
+                    }
+                }
+            };
+        }
+
+        macro_rules! scan_rows_8wide {
+            ($($r_idx:expr),+ ; $dot_expr:expr ; $($v:ident, $pvar:ident, $rsl:ident, $csl:ident, $tsl:ident),+) => {{
+                $(
+                    let $pvar = pi[$r_idx];
+                    let $rsl = &self.hull_rows[$r_idx * cap..$r_idx * cap + n_lam];
+                    let ($csl, $tsl) = $rsl.as_chunks::<8>();
+                )+
+                for ci in 0..(n_lam / 8) {
+                    let mut d = [0.0_f64; 8];
+                    $(let $v = &$csl[ci];)+
+                    for lane in 0..8 {
+                        d[lane] = $dot_expr($($pvar, $v[lane]),+);
+                    }
+                    let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
+                    let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
+                    if m0.max(m1) > gate {
+                        let base = ci * 8;
+                        for (lane, &dl) in d.iter().enumerate() {
+                            check_lam!(base + lane, dl);
+                        }
+                    }
+                }
+                for lane in 0..(n_lam - n8) {
+                    let dl = $dot_expr($($pvar, $tsl[lane]),+);
+                    check_lam!(n8 + lane, dl);
+                }
+            }};
+        }
+
+        match p_scan {
+            4 => scan_rows_8wide!(
+                0, 1, 2, 3;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64| {
+                    (p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3
+            ),
+            5 => scan_rows_8wide!(
+                0, 1, 2, 3, 4;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + p4 * v4
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4
+            ),
+            6 => scan_rows_8wide!(
+                0, 1, 2, 3, 4, 5;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + (p4 * v4 + p5 * v5)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5
+            ),
+            7 => scan_rows_8wide!(
+                0, 1, 2, 3, 4, 5, 6;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64, p6: f64, v6: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + ((p4 * v4 + p5 * v5) + p6 * v6)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5,
+                v6, p6, r6, c6, t6
+            ),
+            8 => scan_rows_8wide!(
+                0, 1, 2, 3, 4, 5, 6, 7;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64, p6: f64, v6: f64, p7: f64, v7: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + ((p4 * v4 + p5 * v5) + (p6 * v6 + p7 * v7))
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5,
+                v6, p6, r6, c6, t6,
+                v7, p7, r7, c7, t7
+            ),
+            _ => {
+                let mut j = 0usize;
+                while j < n8 {
+                    let mut d = [0.0_f64; 8];
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            let row = &self.hull_rows[r * cap + j..r * cap + j + 8];
+                            for lane in 0..8 {
+                                d[lane] += pr * row[lane];
+                            }
+                        }
+                    }
+                    let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
+                    let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
+                    if m0.max(m1) > gate {
+                        for (lane, &dl) in d.iter().enumerate() {
+                            check_lam!(j + lane, dl);
+                        }
+                    }
+                    j += 8;
+                }
+                for col in n8..n_lam {
+                    let mut dl = 0.0_f64;
+                    for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                        if pr != 0.0 {
+                            dl += pr * self.hull_rows[r * cap + col];
+                        }
+                    }
+                    check_lam!(col, dl);
+                }
+            }
+        }
+        best_j
+    }
+
+    #[inline]
+    fn price_hull_bland(&self, n_lam: usize, opt_tol: f64) -> Option<usize> {
+        let p = self.p;
+        let cap = self.hull_cap;
+        let n = self.n;
+        let pi = &self.scratch.pi[..p];
+        let p_scan = if self.has_rts_row { p - 1 } else { p };
+        let pi_rts = if self.has_rts_row { pi[p - 1] } else { 0.0 };
+        let thresh = opt_tol - pi_rts;
+
+        for col in 0..n_lam {
+            if self.is_basic[col] {
+                continue;
+            }
+            let mut dl = 0.0_f64;
+            for (r, &pr) in pi.iter().enumerate().take(p_scan) {
+                if pr != 0.0 {
+                    dl += pr * self.hull_rows[r * cap + col];
+                }
+            }
+            if dl > thresh {
+                return Some(col);
+            }
+        }
+        let neg_tol = -opt_tol;
+        for f in 0..self.n_fixed {
+            let col = n + f;
+            if !self.is_basic[col]
+                && self.c_fixed[f] - dot_fast4(pi, &self.fixed_cols[f * p..(f + 1) * p]) < neg_tol
+            {
+                return Some(col);
+            }
+        }
+        None
+    }
+
+    fn solve_hull_lp(&mut self, n_lam: usize, analytic: Option<DeaAnalyticBasis>) -> Option<f64> {
+        let p = self.p;
+        let n = self.n;
+        self.is_basic[..n_lam].fill(false);
+        self.is_basic[n..n + self.n_fixed].fill(false);
+        for k in 0..p {
+            self.is_basic[self.basis[k]] = true;
+        }
+
+        let b_inf = vec_inf_norm(&self.b_local[..p]);
+        let feas_tol = self.config.feasibility_tol * (1.0 + b_inf);
+        let neg_clamp = -100.0 * feas_tol;
+
+        let analytic_ok = match analytic {
+            Some(spec) => init_dea_basis_inv_and_xb(
+                spec,
+                p,
+                &self.hull_cols,
+                &self.fixed_cols[..p],
+                &self.b_local[..p],
+                &mut self.scratch.inv_b,
+                &mut self.scratch.x_b,
+            ),
+            None => false,
+        };
+        if !analytic_ok {
+            if !self.factorize_hull_basis()
+                || self
+                    .scratch
+                    .lu
+                    .solve_into(&self.b_local[..p], &mut self.scratch.x_b)
+                    .is_err()
+            {
+                return None;
+            }
+            for v in &mut self.scratch.x_b[..p] {
+                if *v < 0.0 && *v >= neg_clamp {
+                    *v = 0.0;
+                } else if *v < neg_clamp {
+                    return None;
+                }
+            }
+            if rebuild_inv_b_from_lu(p, &mut self.scratch).is_err() {
+                return None;
+            }
+        } else {
+            for v in &mut self.scratch.x_b[..p] {
+                if *v < 0.0 && *v >= neg_clamp {
+                    *v = 0.0;
+                } else if *v < neg_clamp {
+                    return None;
+                }
+            }
+        }
+
+        let refactor_freq = self.config.refactor_frequency.max(1);
+        let mut inv_updates = 0usize;
+        let mut stall_count = 0usize;
+        let mut iters = 0usize;
+
+        loop {
+            self.btran_hull();
+            let pi_inf = vec_inf_norm(&self.scratch.pi[..p]);
+            let opt_tol = self.config.optimality_tol * (1.0 + 1.0_f64.max(pi_inf));
+            let use_bland = stall_count >= self.config.stall_limit;
+
+            let enter_col = if use_bland {
+                self.price_hull_bland(n_lam, opt_tol)
+            } else {
+                self.price_hull_normalized(n_lam, opt_tol)
+            };
+
+            let Some(enter_j) = enter_col else {
+                if inv_updates > 0 {
+                    if !self.factorize_hull_basis()
+                        || self
+                            .scratch
+                            .lu
+                            .solve_into(&self.b_local[..p], &mut self.scratch.x_b)
+                            .is_err()
+                    {
+                        return None;
+                    }
+                    for v in &mut self.scratch.x_b[..p] {
+                        if *v < 0.0 && *v >= neg_clamp {
+                            *v = 0.0;
+                        } else if *v < neg_clamp {
+                            return None;
+                        }
+                    }
+                    for k in 0..p {
+                        self.scratch.c_b[k] = self.hull_cost(self.basis[k]);
+                    }
+                    if self
+                        .scratch
+                        .lu
+                        .solve_transpose_into(
+                            &self.scratch.c_b,
+                            &mut self.scratch.btran_work,
+                            &mut self.scratch.pi_check,
+                        )
+                        .is_err()
+                    {
+                        return None;
+                    }
+                    let mut pi_drift = 0.0_f64;
+                    for r in 0..p {
+                        let d = (self.scratch.pi_check[r] - self.scratch.pi[r]).abs();
+                        if d > pi_drift {
+                            pi_drift = d;
+                        }
+                    }
+                    self.scratch.pi[..p].copy_from_slice(&self.scratch.pi_check[..p]);
+                    inv_updates = 0;
+                    if pi_drift > 1e-12 * (1.0 + pi_inf) {
+                        if rebuild_inv_b_from_lu(p, &mut self.scratch).is_err() {
+                            return None;
+                        }
+                        continue;
+                    }
+                }
+                // Verify primal residual and strong duality on active basis.
+                let xb_inf = vec_inf_norm(&self.scratch.x_b[..p]);
+                let neg_lim = -self.config.verify_tol * (1.0 + xb_inf);
+                let mut obj_p = 0.0_f64;
+                let mut obj_p_abs = 0.0_f64;
+                for k in 0..p {
+                    let val = self.scratch.x_b[k];
+                    if val < neg_lim || !val.is_finite() {
+                        return None;
+                    }
+                    let term = self.hull_cost(self.basis[k]) * val.max(0.0);
+                    obj_p += term;
+                    obj_p_abs += term.abs();
+                }
+                let mut primal_res = 0.0_f64;
+                for r in 0..p {
+                    let mut lhs = 0.0_f64;
+                    for k in 0..p {
+                        let val = self.scratch.x_b[k].max(0.0);
+                        if val != 0.0 {
+                            let col = self.hull_col_slice(self.basis[k]);
+                            lhs += col[r] * val;
+                        }
+                    }
+                    let err = (lhs - self.b_local[r]).abs();
+                    if err > primal_res {
+                        primal_res = err;
+                    }
+                }
+                if !primal_res.is_finite() || primal_res > self.config.verify_tol * (1.0 + b_inf) {
+                    return None;
+                }
+                let mut obj_d = 0.0_f64;
+                let mut obj_d_abs = 0.0_f64;
+                for r in 0..p {
+                    let term = self.b_local[r] * self.scratch.pi[r];
+                    obj_d += term;
+                    obj_d_abs += term.abs();
+                }
+                let gap = (obj_p - obj_d).abs();
+                if !obj_p.is_finite()
+                    || gap > self.config.verify_tol * (1.0 + obj_p_abs.max(obj_d_abs))
+                {
+                    return None;
+                }
+                let score = match self.orientation {
+                    Orientation::Input => obj_p,
+                    Orientation::Output => -obj_p,
+                };
+                return (score.is_finite() && score > 0.0).then_some(score);
+            };
+
+            if iters >= self.config.max_iterations {
+                return None;
+            }
+
+            let col_enter = if enter_j < n {
+                &self.hull_cols[enter_j * p..(enter_j + 1) * p]
+            } else {
+                let f = enter_j - n;
+                &self.fixed_cols[f * p..(f + 1) * p]
+            };
+            ftran_from_inv_b(p, &self.scratch.inv_b, col_enter, &mut self.scratch.d);
+
+            let mut d_max = 0.0_f64;
+            for &dk in &self.scratch.d[..p] {
+                if dk > d_max {
+                    d_max = dk;
+                }
+            }
+            if d_max <= self.config.pivot_tol {
+                if inv_updates > 0 {
+                    inv_updates = 0;
+                    if !self.factorize_hull_basis()
+                        || self
+                            .scratch
+                            .lu
+                            .solve_into(&self.b_local[..p], &mut self.scratch.x_b)
+                            .is_err()
+                        || rebuild_inv_b_from_lu(p, &mut self.scratch).is_err()
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                return None;
+            }
+
+            let leave_row = if use_bland {
+                let mut min_ratio = f64::INFINITY;
+                for k in 0..p {
+                    let dk = self.scratch.d[k];
+                    if dk > self.config.pivot_tol {
+                        let ratio = self.scratch.x_b[k].max(0.0) / dk;
+                        if ratio < min_ratio {
+                            min_ratio = ratio;
+                        }
+                    }
+                }
+                let tie_tol = 1e-12 * (1.0 + min_ratio);
+                let mut chosen = 0usize;
+                let mut best_var = usize::MAX;
+                for k in 0..p {
+                    let dk = self.scratch.d[k];
+                    if dk > self.config.pivot_tol {
+                        let ratio = self.scratch.x_b[k].max(0.0) / dk;
+                        if ratio <= min_ratio + tie_tol && self.basis[k] < best_var {
+                            best_var = self.basis[k];
+                            chosen = k;
+                        }
+                    }
+                }
+                chosen
+            } else {
+                let mut ratios = [0.0_f64; 32];
+                let mut theta_max = f64::INFINITY;
+                for k in 0..p {
+                    let dk = self.scratch.d[k];
+                    if dk > self.config.pivot_tol {
+                        let xk = self.scratch.x_b[k].max(0.0);
+                        ratios[k] = xk / dk;
+                        let relaxed = (xk + feas_tol) / dk;
+                        if relaxed < theta_max {
+                            theta_max = relaxed;
+                        }
+                    }
+                }
+                let mut chosen: Option<usize> = None;
+                let mut best_piv = 0.0_f64;
+                for k in 0..p {
+                    let dk = self.scratch.d[k];
+                    if dk > self.config.pivot_tol && ratios[k] <= theta_max && dk > best_piv {
+                        best_piv = dk;
+                        chosen = Some(k);
+                    }
+                }
+                match chosen {
+                    Some(k) => k,
+                    None => {
+                        let mut best_k = 0usize;
+                        let mut best_ratio = f64::INFINITY;
+                        for k in 0..p {
+                            if self.scratch.d[k] > self.config.pivot_tol && ratios[k] < best_ratio {
+                                best_ratio = ratios[k];
+                                best_k = k;
+                            }
+                        }
+                        best_k
+                    }
+                }
+            };
+
+            let piv = self.scratch.d[leave_row];
+            let step = (self.scratch.x_b[leave_row] / piv).max(0.0);
+            let leaving_var = self.basis[leave_row];
+            self.is_basic[leaving_var] = false;
+            self.is_basic[enter_j] = true;
+            self.basis[leave_row] = enter_j;
+            iters += 1;
+
+            if step <= feas_tol {
+                stall_count += 1;
+            } else {
+                stall_count = 0;
+            }
+
+            let can_rank1 = inv_updates + 1 < refactor_freq
+                && piv > 1e-4 * d_max
+                && piv > self.config.pivot_tol * 1e3;
+            if can_rank1 {
+                sherman_morrison_update_inv_b(
+                    p,
+                    &mut self.scratch.inv_b,
+                    &self.scratch.d,
+                    leave_row,
+                );
+                for k in 0..p {
+                    if k == leave_row {
+                        self.scratch.x_b[k] = step;
+                    } else {
+                        self.scratch.x_b[k] =
+                            (self.scratch.x_b[k] - step * self.scratch.d[k]).max(0.0);
+                    }
+                }
+                inv_updates += 1;
+            } else {
+                inv_updates = 0;
+                if !self.factorize_hull_basis()
+                    || self
+                        .scratch
+                        .lu
+                        .solve_into(&self.b_local[..p], &mut self.scratch.x_b)
+                        .is_err()
+                    || rebuild_inv_b_from_lu(p, &mut self.scratch).is_err()
+                {
+                    return None;
+                }
+                for v in &mut self.scratch.x_b[..p] {
+                    if *v < 0.0 && *v >= neg_clamp {
+                        *v = 0.0;
+                    } else if *v < neg_clamp {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn setup_dmu_radial_and_basis(&mut self, dmu: usize, ref_slot: usize) -> DeaAnalyticBasis {
+        let m = self.m;
+        let s = self.s;
+        let xr = &self.scaled_x[dmu * m..(dmu + 1) * m];
+        let yr = &self.scaled_y[dmu * s..(dmu + 1) * s];
+        let p = self.p;
+        self.fixed_cols[..p].fill(0.0);
+        self.b_local[..p].fill(0.0);
+
+        let mut r0 = 0usize;
+        let mut best_x = -1.0_f64;
+        for r in 0..m {
+            let v = xr[r];
+            if v > best_x {
+                best_x = v;
+                r0 = r;
+            }
+            match self.orientation {
+                Orientation::Input => self.fixed_cols[r] = -v,
+                Orientation::Output => self.b_local[r] = v,
+            }
+        }
+        let mut k0 = 0usize;
+        let mut best_y = -1.0_f64;
+        for k in 0..s {
+            let v = yr[k];
+            if v > best_y {
+                best_y = v;
+                k0 = k;
+            }
+            match self.orientation {
+                Orientation::Input => self.b_local[m + k] = v,
+                Orientation::Output => self.fixed_cols[m + k] = -v,
+            }
+        }
+        if self.has_rts_row {
+            self.b_local[m + s] = 1.0;
+        }
+
+        let mut pos = 0usize;
+        self.basis[pos] = self.col_radial;
+        pos += 1;
+        self.basis[pos] = ref_slot;
+        pos += 1;
+        match (self.orientation, self.rts) {
+            (Orientation::Input, ReturnsToScale::Crs)
+            | (Orientation::Output, ReturnsToScale::Crs) => {
+                for r in 0..m {
+                    if r != r0 {
+                        self.basis[pos] = self.slack_in_start + r;
+                        pos += 1;
+                    }
+                }
+                for k in 0..s {
+                    if k != k0 {
+                        self.basis[pos] = self.slack_out_start + k;
+                        pos += 1;
+                    }
+                }
+            }
+            (Orientation::Input, _) => {
+                for r in 0..m {
+                    if r != r0 {
+                        self.basis[pos] = self.slack_in_start + r;
+                        pos += 1;
+                    }
+                }
+                for k in 0..s {
+                    self.basis[pos] = self.slack_out_start + k;
+                    pos += 1;
+                }
+            }
+            (Orientation::Output, _) => {
+                for r in 0..m {
+                    self.basis[pos] = self.slack_in_start + r;
+                    pos += 1;
+                }
+                for k in 0..s {
+                    if k != k0 {
+                        self.basis[pos] = self.slack_out_start + k;
+                        pos += 1;
+                    }
+                }
+            }
+        }
+        let _ = self.rts_slack_col;
+
+        DeaAnalyticBasis {
+            is_input: self.orientation == Orientation::Input,
+            has_rts_row: self.has_rts_row,
+            m,
+            s,
+            r0,
+            k0,
+            ref_col_idx: ref_slot,
+        }
+    }
+
+    /// Evaluates `ratio[i] * self_score(i; ref_x, ref_y)` for all `i in 0..n` using exact
+    /// Frontier-Hull compression (`Dulá 2011`) and zero heap allocations per replication.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_self_scaled_into(
+        &mut self,
+        eval_x_fallback: &[f64],
+        eval_y_fallback: &[f64],
+        ref_x: &[f64],
+        ref_y: &[f64],
+        ref_x_changed: bool,
+        ref_y_changed: bool,
+        ratios: Option<&[f64]>,
+        priority_order: &[usize],
+        k_init: usize,
+        warm_bases: Option<&[usize]>,
+        orig_seed: Option<&[usize]>,
+        out_scores: &mut [f64],
+    ) -> Result<()> {
+        let n = self.n;
+        let m = self.m;
+        let s = self.s;
+        let p = self.p;
+
+        // Fall back for small N or high p > 32.
+        if p > 32 || n < 48 {
+            return self.fallback.evaluate_into_warm(
+                eval_x_fallback,
+                eval_y_fallback,
+                ref_x,
+                ref_y,
+                ref_x_changed,
+                ref_y_changed,
+                None,
+                None,
+                out_scores,
+            );
+        }
+
+        // 1. Update scaled reference coordinates only for modified side.
+        let need_x = !self.initialized || ref_x_changed;
+        let need_y = !self.initialized || ref_y_changed;
+        if need_x {
+            self.in_max.fill(0.0);
+            for j in 0..n {
+                let xr = &ref_x[j * m..(j + 1) * m];
+                for r in 0..m {
+                    if xr[r] > self.in_max[r] {
+                        self.in_max[r] = xr[r];
+                    }
+                }
+            }
+            for r in 0..m {
+                self.in_inv[r] = if self.in_max[r] > 0.0 {
+                    1.0 / self.in_max[r]
+                } else {
+                    1.0
+                };
+            }
+            for j in 0..n {
+                let src = &ref_x[j * m..(j + 1) * m];
+                let dst = &mut self.scaled_x[j * m..(j + 1) * m];
+                for r in 0..m {
+                    dst[r] = src[r] * self.in_inv[r];
+                }
+            }
+        }
+        if need_y {
+            self.out_max.fill(0.0);
+            for j in 0..n {
+                let yr = &ref_y[j * s..(j + 1) * s];
+                for k in 0..s {
+                    if yr[k] > self.out_max[k] {
+                        self.out_max[k] = yr[k];
+                    }
+                }
+            }
+            for k in 0..s {
+                self.out_inv[k] = if self.out_max[k] > 0.0 {
+                    1.0 / self.out_max[k]
+                } else {
+                    1.0
+                };
+            }
+            for j in 0..n {
+                let src = &ref_y[j * s..(j + 1) * s];
+                let dst = &mut self.scaled_y[j * s..(j + 1) * s];
+                for k in 0..s {
+                    dst[k] = src[k] * self.out_inv[k];
+                }
+            }
+        }
+        self.initialized = true;
+
+        // 2. Seed initial hull F with optional orig_seed (so warm_bases resolve in-hull) and top k_init candidates.
+        self.hull_len = 0;
+        self.hull_max_inv_norm = 0.0;
+        self.in_hull.fill(false);
+        self.orig_to_slot.fill(usize::MAX);
+        self.p1_f_len.fill(usize::MAX);
+        if let Some(seed_cols) = orig_seed {
+            for &dmu in seed_cols {
+                if dmu < n && !self.in_hull[dmu] {
+                    if self.hull_len + 1 >= self.hull_cap {
+                        self.grow_hull_cap();
+                    }
+                    let slot = self.hull_len;
+                    self.write_hull_slot(slot, dmu);
+                    self.hull_dmu[slot] = dmu;
+                    self.in_hull[dmu] = true;
+                    self.orig_to_slot[dmu] = slot;
+                    self.hull_len += 1;
+                }
+            }
+        }
+        let init_len = k_init.min(n);
+        for &dmu in priority_order.iter().take(init_len) {
+            if !self.in_hull[dmu] {
+                if self.hull_len + 1 >= self.hull_cap {
+                    self.grow_hull_cap();
+                }
+                let slot = self.hull_len;
+                self.write_hull_slot(slot, dmu);
+                self.hull_dmu[slot] = dmu;
+                self.in_hull[dmu] = true;
+                self.orig_to_slot[dmu] = slot;
+                self.hull_len += 1;
+            }
+        }
+        if self.hull_max_inv_norm <= 0.0 {
+            self.hull_max_inv_norm = 1.0;
+        }
+
+        // 3. Pass 1: exact self-DEA against F union {dmu}.
+        //    Strictly interior DMUs (margin 1e-6) cannot enter any optimal basis.
+        let mut hull_ok = true;
+        for &dmu in priority_order.iter().skip(init_len) {
+            if self.in_hull[dmu] {
+                continue;
+            }
+            if self.hull_len + 1 >= self.hull_cap {
+                self.grow_hull_cap();
+            }
+            let cand_slot = self.hull_len;
+            self.write_hull_slot(cand_slot, dmu);
+
+            // Try warm-starting directly from original optimal basis (zero degeneracy, 1-3 pivots).
+            let mut solved_opt: Option<f64> = None;
+            if let Some(wb_all) = warm_bases {
+                let wb = &wb_all[dmu * p..(dmu + 1) * p];
+                let mut mapped_ok = true;
+                for (k, &orig_var) in wb.iter().enumerate().take(p) {
+                    if orig_var < n {
+                        let sl = if orig_var == dmu {
+                            cand_slot
+                        } else {
+                            self.orig_to_slot[orig_var]
+                        };
+                        if sl == usize::MAX {
+                            mapped_ok = false;
+                            break;
+                        }
+                        self.basis[k] = sl;
+                    } else if orig_var < n + self.n_fixed {
+                        self.basis[k] = orig_var;
+                    } else {
+                        mapped_ok = false;
+                        break;
+                    }
+                }
+                if mapped_ok {
+                    let xr = &self.scaled_x[dmu * m..(dmu + 1) * m];
+                    let yr = &self.scaled_y[dmu * s..(dmu + 1) * s];
+                    self.fixed_cols[..p].fill(0.0);
+                    self.b_local[..p].fill(0.0);
+                    match self.orientation {
+                        Orientation::Input => {
+                            for r in 0..m {
+                                self.fixed_cols[r] = -xr[r];
+                            }
+                            self.b_local[m..(m + s)].copy_from_slice(&yr[..s]);
+                        }
+                        Orientation::Output => {
+                            self.b_local[..m].copy_from_slice(&xr[..m]);
+                            for k in 0..s {
+                                self.fixed_cols[m + k] = -yr[k];
+                            }
+                        }
+                    }
+                    if self.has_rts_row {
+                        self.b_local[m + s] = 1.0;
+                    }
+                    if let Some(sc) = self.solve_hull_lp(cand_slot + 1, None) {
+                        solved_opt = Some(sc);
+                    }
+                }
+            }
+
+            let res_opt = match solved_opt {
+                Some(sc) => Some(sc),
+                None => {
+                    let spec = self.setup_dmu_radial_and_basis(dmu, cand_slot);
+                    self.solve_hull_lp(cand_slot + 1, Some(spec))
+                }
+            };
+            let Some(score) = res_opt else {
+                hull_ok = false;
+                break;
+            };
+            let strictly_dominated = match self.orientation {
+                Orientation::Input => score <= 1.0 - 1e-6,
+                Orientation::Output => score >= 1.0 + 1e-6,
+            } && !self.basis[..p].contains(&cand_slot);
+
+            if strictly_dominated {
+                self.p1_score[dmu] = score;
+                self.p1_f_len[dmu] = cand_slot;
+                self.p1_pi[dmu * p..(dmu + 1) * p].copy_from_slice(&self.scratch.pi[..p]);
+                self.p1_basis[dmu * p..(dmu + 1) * p].copy_from_slice(&self.basis[..p]);
+            } else {
+                // Save Pass-1 certificate for hull DMU as well (remapping cand_slot == self slot).
+                self.p1_score[dmu] = score;
+                self.p1_f_len[dmu] = cand_slot + 1;
+                self.p1_pi[dmu * p..(dmu + 1) * p].copy_from_slice(&self.scratch.pi[..p]);
+                self.p1_basis[dmu * p..(dmu + 1) * p].copy_from_slice(&self.basis[..p]);
+                self.hull_dmu[cand_slot] = dmu;
+                self.in_hull[dmu] = true;
+                self.orig_to_slot[dmu] = cand_slot;
+                self.hull_len += 1;
+            }
+        }
+
+        if !hull_ok {
+            return self.fallback.evaluate_into_warm(
+                eval_x_fallback,
+                eval_y_fallback,
+                ref_x,
+                ref_y,
+                ref_x_changed,
+                ref_y_changed,
+                None,
+                None,
+                out_scores,
+            );
+        }
+
+        let final_len = self.hull_len;
+        let p_scan = if self.has_rts_row { p - 1 } else { p };
+
+        // 4. Pass 2a: certify dominated DMUs via dual check on only newly added hull columns.
+        for dmu in 0..n {
+            if self.in_hull[dmu] {
+                continue;
+            }
+            let f_start = self.p1_f_len[dmu];
+            let mut violated = false;
+            if f_start < final_len {
+                let pi = &self.p1_pi[dmu * p..(dmu + 1) * p];
+                let pi_inf = vec_inf_norm(pi);
+                let opt_tol = self.config.optimality_tol * (1.0 + 1.0_f64.max(pi_inf));
+                let pi_rts = if self.has_rts_row { pi[p - 1] } else { 0.0 };
+                let thresh = 0.5 * opt_tol - pi_rts;
+                for slot in f_start..final_len {
+                    let col = &self.hull_cols[slot * p..slot * p + p_scan];
+                    if dot_small(&pi[..p_scan], col) > thresh {
+                        violated = true;
+                        break;
+                    }
+                }
+            }
+            let self_score = if !violated {
+                self.p1_score[dmu]
+            } else {
+                let xr = &self.scaled_x[dmu * m..(dmu + 1) * m];
+                let yr = &self.scaled_y[dmu * s..(dmu + 1) * s];
+                self.fixed_cols[..p].fill(0.0);
+                self.b_local[..p].fill(0.0);
+                match self.orientation {
+                    Orientation::Input => {
+                        for r in 0..m {
+                            self.fixed_cols[r] = -xr[r];
+                        }
+                        self.b_local[m..(m + s)].copy_from_slice(&yr[..s]);
+                    }
+                    Orientation::Output => {
+                        self.b_local[..m].copy_from_slice(&xr[..m]);
+                        for k in 0..s {
+                            self.fixed_cols[m + k] = -yr[k];
+                        }
+                    }
+                }
+                if self.has_rts_row {
+                    self.b_local[m + s] = 1.0;
+                }
+                self.basis[..p].copy_from_slice(&self.p1_basis[dmu * p..(dmu + 1) * p]);
+                let Some(sc) = self.solve_hull_lp(final_len, None) else {
+                    hull_ok = false;
+                    break;
+                };
+                sc
+            };
+            let clamped = clamp_self_score(self_score, self.orientation, self.config.verify_tol);
+            out_scores[dmu] = match ratios {
+                Some(r) => r[dmu] * clamped,
+                None => clamped,
+            };
+        }
+
+        if !hull_ok {
+            return self.fallback.evaluate_into_warm(
+                eval_x_fallback,
+                eval_y_fallback,
+                ref_x,
+                ref_y,
+                ref_x_changed,
+                ref_y_changed,
+                None,
+                None,
+                out_scores,
+            );
+        }
+
+        // 5. Pass 2b: certify or evaluate all hull DMUs against final hull F.
+        for slot in 0..final_len {
+            let dmu = self.hull_dmu[slot];
+            let f_start = self.p1_f_len[dmu];
+            let self_score = if f_start != usize::MAX {
+                let mut violated = false;
+                if f_start < final_len {
+                    let pi = &self.p1_pi[dmu * p..(dmu + 1) * p];
+                    let pi_inf = vec_inf_norm(pi);
+                    let opt_tol = self.config.optimality_tol * (1.0 + 1.0_f64.max(pi_inf));
+                    let pi_rts = if self.has_rts_row { pi[p - 1] } else { 0.0 };
+                    let thresh = 0.5 * opt_tol - pi_rts;
+                    for s_idx in f_start..final_len {
+                        let col = &self.hull_cols[s_idx * p..s_idx * p + p_scan];
+                        if dot_small(&pi[..p_scan], col) > thresh {
+                            violated = true;
+                            break;
+                        }
+                    }
+                }
+                if !violated {
+                    self.p1_score[dmu]
+                } else {
+                    let xr = &self.scaled_x[dmu * m..(dmu + 1) * m];
+                    let yr = &self.scaled_y[dmu * s..(dmu + 1) * s];
+                    self.fixed_cols[..p].fill(0.0);
+                    self.b_local[..p].fill(0.0);
+                    match self.orientation {
+                        Orientation::Input => {
+                            for r in 0..m {
+                                self.fixed_cols[r] = -xr[r];
+                            }
+                            self.b_local[m..(m + s)].copy_from_slice(&yr[..s]);
+                        }
+                        Orientation::Output => {
+                            self.b_local[..m].copy_from_slice(&xr[..m]);
+                            for k in 0..s {
+                                self.fixed_cols[m + k] = -yr[k];
+                            }
+                        }
+                    }
+                    if self.has_rts_row {
+                        self.b_local[m + s] = 1.0;
+                    }
+                    self.basis[..p].copy_from_slice(&self.p1_basis[dmu * p..(dmu + 1) * p]);
+                    let Some(sc) = self.solve_hull_lp(final_len, None) else {
+                        hull_ok = false;
+                        break;
+                    };
+                    sc
+                }
+            } else {
+                let spec = self.setup_dmu_radial_and_basis(dmu, slot);
+                let Some(sc) = self.solve_hull_lp(final_len, Some(spec)) else {
+                    hull_ok = false;
+                    break;
+                };
+                sc
+            };
+            let clamped = clamp_self_score(self_score, self.orientation, self.config.verify_tol);
+            out_scores[dmu] = match ratios {
+                Some(r) => r[dmu] * clamped,
+                None => clamped,
+            };
+        }
+
+        if !hull_ok {
+            return self.fallback.evaluate_into_warm(
+                eval_x_fallback,
+                eval_y_fallback,
+                ref_x,
+                ref_y,
+                ref_x_changed,
+                ref_y_changed,
+                None,
+                None,
+                out_scores,
+            );
+        }
+
+        Ok(())
+    }
+}
+
 /// Reusable thread-local zero-allocation Stage 1 DEA workspace for bootstrap loops
 /// (Simar-Wilson 1998, Simar-Wilson 2002 RTS test, Simar-Wilson 2007 Algorithm #2).
 ///
@@ -1718,6 +3092,33 @@ pub(crate) fn solve_stage1_scores_and_bases_with_self_basis(
     slack_seed.extend((template.n_ref + 1)..template.q);
 
     if threads <= 1 || n < 8 {
+        if !capture_bases && n >= 64 && p <= 32 && std::ptr::eq(evaluated, reference) {
+            let m_in = reference.n_inputs();
+            let s_out = reference.n_outputs();
+            let mut hws =
+                HullDeaWorkspace::new(n, m_in, s_out, orientation, rts, simplex_config, &[])?;
+            let order: Vec<usize> = (0..n).collect();
+            let mut scores = vec![f64::NAN; n];
+            hws.evaluate_self_scaled_into(
+                evaluated.inputs_slice(),
+                evaluated.outputs_slice(),
+                reference.inputs_slice(),
+                reference.outputs_slice(),
+                true,
+                true,
+                None,
+                &order,
+                if n >= 128 { 64 } else { 0 },
+                None,
+                None,
+                &mut scores,
+            )?;
+            let out: Vec<Option<f64>> = scores
+                .into_iter()
+                .map(|v| (v.is_finite() && v > 0.0).then_some(v))
+                .collect();
+            return Ok((out, bases, p));
+        }
         let mut radial_col = vec![0.0_f64; p];
         let mut b_local = vec![0.0_f64; p];
         let mut init_basis = vec![0usize; p];

@@ -6,14 +6,15 @@ use std::f64::consts::PI;
 use crate::data::{DeaDataset, EnvironmentalData};
 use crate::dea::{
     resolve_num_threads, solve_stage1_scores_and_bases_with_self_basis,
-    solve_stage1_scores_with_self_basis, BootstrapDeaWorkspace, Orientation, ReturnsToScale,
+    solve_stage1_scores_with_self_basis, BootstrapDeaWorkspace, HullDeaWorkspace, Orientation,
+    ReturnsToScale,
 };
 use crate::error::{BankdeaError, Result};
 use crate::linalg::{
     chi2_sf, dot_fast4, inv_mills_ratio, kahan_sum, laplace_tail_cf, quantile_type7,
-    quantile_type7_presorted, scale_copy_fast4, std_normal_cdf, std_normal_log_cdf, std_normal_pdf,
-    student_t_two_sided_pvalue, CholeskyFactorization, DenseMatrix, LuFactorization,
-    QrFactorization, WelfordAccumulator,
+    quantile_type7_presorted, scale_copy_fast4, std_normal_cdf, std_normal_log_cdf,
+    std_normal_pdf_and_cdf, student_t_two_sided_pvalue, CholeskyFactorization, DenseMatrix,
+    LuFactorization, QrFactorization, WelfordAccumulator,
 };
 use crate::rng::Xoshiro256PlusPlus;
 use crate::simplex::SimplexConfig;
@@ -337,6 +338,139 @@ fn eval_loglik_grad_hess_eta_into(
     grad.fill(0.0);
     hess.fill(0.0);
 
+    if k == 4 {
+        let [b0, b1, b2, b3] = [beta[0], beta[1], beta[2], beta[3]];
+        let (mut g0, mut g1, mut g2, mut g3, mut g4) =
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut h00, mut h01, mut h02, mut h03, mut h04) =
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut h11, mut h12, mut h13, mut h14) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut h22, mut h23, mut h24) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut h33, mut h34) = (0.0_f64, 0.0_f64);
+        let mut h44 = 0.0_f64;
+
+        for (i, &yi) in y.iter().enumerate().take(m) {
+            let z_row = &z_slice[i * 4..i * 4 + 4];
+            let [z0, z1, z2, z3] = [z_row[0], z_row[1], z_row[2], z_row[3]];
+            let zb = (z0 * b0 + z1 * b1) + (z2 * b2 + z3 * b3);
+            let a_i = (zb - c) * inv_sigma;
+            let (ll_i, g_b, g_e, h_bb, h_be, h_ee) = if a_i >= -5.0 {
+                let e_i = (yi - zb) * inv_sigma;
+                let (pdf_a, log_phi_a, cdf) = if a_i >= 5.0 {
+                    let (pdf, tail) = std_normal_pdf_and_cdf(-a_i);
+                    (pdf, (-tail).ln_1p(), 1.0 - tail)
+                } else {
+                    let (pdf, c_val) = std_normal_pdf_and_cdf(a_i);
+                    (pdf, c_val.ln(), c_val)
+                };
+                let lam = pdf_a / cdf;
+                let kap = (lam * (a_i + lam)).clamp(0.0, 1.0);
+                let omk = (1.0 - kap).max(0.0);
+
+                let ll_i = -half_ln_2pi - eta - 0.5 * e_i * e_i - log_phi_a;
+                let g_b = (e_i - lam) * inv_sigma;
+                let g_e = e_i * e_i - 1.0 + a_i * lam;
+                let h_bb = omk * inv_sigma2;
+                let h_be = -(2.0 * e_i - lam + a_i * kap) * inv_sigma;
+                let h_ee = -2.0 * e_i * e_i - a_i * lam + a_i * a_i * kap;
+                (ll_i, g_b, g_e, h_bb, h_be, h_ee)
+            } else {
+                let x = -a_i;
+                let d = (yi - c) * inv_sigma;
+                let h1 = laplace_tail_cf(x, 1);
+                let h2 = laplace_tail_cf(x, 2);
+                let h3 = laplace_tail_cf(x, 3);
+                let omk = (h1 * (h2 - h1)).max(0.0);
+                let t_cf = (h1 * h2 * (h3 - h1)).max(0.0);
+
+                let ll_i = -eta - 0.5 * d * d - d * x + (x + h1).ln();
+                let g_b = (d - h1) * inv_sigma;
+                let g_e = d * d + 2.0 * d * x - 1.0 - x * h1;
+                let h_bb = omk * inv_sigma2;
+                let h_be = -(2.0 * d - t_cf) * inv_sigma;
+                let h_ee = -2.0 * d * d - 4.0 * d * x + x * t_cf;
+                (ll_i, g_b, g_e, h_bb, h_be, h_ee)
+            };
+
+            let t = ll_sum + ll_i;
+            if ll_sum.abs() >= ll_i.abs() {
+                ll_comp += (ll_sum - t) + ll_i;
+            } else {
+                ll_comp += (ll_i - t) + ll_sum;
+            }
+            ll_sum = t;
+
+            g0 += g_b * z0;
+            g1 += g_b * z1;
+            g2 += g_b * z2;
+            g3 += g_b * z3;
+            g4 += g_e;
+
+            h04 += h_be * z0;
+            h14 += h_be * z1;
+            h24 += h_be * z2;
+            h34 += h_be * z3;
+            h44 += h_ee;
+
+            let wz0 = h_bb * z0;
+            h00 -= wz0 * z0;
+            h01 -= wz0 * z1;
+            h02 -= wz0 * z2;
+            h03 -= wz0 * z3;
+
+            let wz1 = h_bb * z1;
+            h11 -= wz1 * z1;
+            h12 -= wz1 * z2;
+            h13 -= wz1 * z3;
+
+            let wz2 = h_bb * z2;
+            h22 -= wz2 * z2;
+            h23 -= wz2 * z3;
+
+            h33 -= h_bb * z3 * z3;
+        }
+
+        grad[0] = g0;
+        grad[1] = g1;
+        grad[2] = g2;
+        grad[3] = g3;
+        grad[4] = g4;
+
+        hess[0] = h00;
+        hess[1] = h01;
+        hess[2] = h02;
+        hess[3] = h03;
+        hess[4] = h04;
+        hess[5] = h01;
+        hess[6] = h11;
+        hess[7] = h12;
+        hess[8] = h13;
+        hess[9] = h14;
+        hess[10] = h02;
+        hess[11] = h12;
+        hess[12] = h22;
+        hess[13] = h23;
+        hess[14] = h24;
+        hess[15] = h03;
+        hess[16] = h13;
+        hess[17] = h23;
+        hess[18] = h33;
+        hess[19] = h34;
+        hess[20] = h04;
+        hess[21] = h14;
+        hess[22] = h24;
+        hess[23] = h34;
+        hess[24] = h44;
+
+        let log_lik = ll_sum + ll_comp;
+        if !log_lik.is_finite() {
+            return Err(BankdeaError::NonFiniteValue {
+                context: "eval_loglik_grad_hess_eta log_likelihood",
+            });
+        }
+        return Ok(log_lik);
+    }
+
     for (i, &yi) in y.iter().enumerate().take(m) {
         let z_row = &z_slice[i * k..(i + 1) * k];
         let zb = dot_fast4(z_row, beta);
@@ -344,14 +478,14 @@ fn eval_loglik_grad_hess_eta_into(
         let (ll_i, g_beta_coef, g_eta_i, h_bb_weight, h_b_eta_coef, h_eta_eta_i) = if a_i >= -5.0 {
             let e_i = (yi - zb) * inv_sigma;
             // Single CDF + single PDF evaluation replaces 4 redundant erfc_accurate calls.
-            let (log_phi_a, cdf) = if a_i >= 5.0 {
-                let tail = std_normal_cdf(-a_i);
-                ((-tail).ln_1p(), 1.0 - tail)
+            let (pdf_a, log_phi_a, cdf) = if a_i >= 5.0 {
+                let (pdf, tail) = std_normal_pdf_and_cdf(-a_i);
+                (pdf, (-tail).ln_1p(), 1.0 - tail)
             } else {
-                let c_val = std_normal_cdf(a_i);
-                (c_val.ln(), c_val)
+                let (pdf, c_val) = std_normal_pdf_and_cdf(a_i);
+                (pdf, c_val.ln(), c_val)
             };
-            let lam = std_normal_pdf(a_i) / cdf;
+            let lam = pdf_a / cdf;
             let kap = (lam * (a_i + lam)).clamp(0.0, 1.0);
             let omk = (1.0 - kap).max(0.0);
 
@@ -435,6 +569,34 @@ fn eval_loglik_eta(y: &[f64], z_slice: &[f64], k: usize, c: f64, beta: &[f64], e
 
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
+    if k == 4 {
+        let [b0, b1, b2, b3] = [beta[0], beta[1], beta[2], beta[3]];
+        for (i, &yi) in y.iter().enumerate().take(m) {
+            let z_row = &z_slice[i * 4..i * 4 + 4];
+            let zb = (z_row[0] * b0 + z_row[1] * b1) + (z_row[2] * b2 + z_row[3] * b3);
+            let a_i = (zb - c) * inv_sigma;
+            let ll_i = if a_i >= -5.0 {
+                let e_i = (yi - zb) * inv_sigma;
+                -half_ln_2pi - eta - 0.5 * e_i * e_i - std_normal_log_cdf(a_i)
+            } else {
+                let x = -a_i;
+                let d = (yi - c) * inv_sigma;
+                let h1 = laplace_tail_cf(x, 1);
+                -eta - 0.5 * d * d - d * x + (x + h1).ln()
+            };
+            if !ll_i.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let t = sum + ll_i;
+            if sum.abs() >= ll_i.abs() {
+                comp += (sum - t) + ll_i;
+            } else {
+                comp += (ll_i - t) + sum;
+            }
+            sum = t;
+        }
+        return sum + comp;
+    }
     for (i, &yi) in y.iter().enumerate().take(m) {
         let z_row = &z_slice[i * k..(i + 1) * k];
         let zb = dot_fast4(z_row, beta);
@@ -685,23 +847,20 @@ fn run_newton_mle_into(
             alpha = (3.0 / ws.step_dir[k].abs()).min(1.0);
         }
         let mut accepted = false;
+        let mut have_cand_gh = false;
+        let mut cand_ll = f64::NEG_INFINITY;
         let mut next_eta = ws.eta;
 
-        for _ in 0..45 {
+        for ls_step in 0..45 {
             for j in 0..k {
                 ws.next_beta[j] = ws.beta[j] + alpha * ws.step_dir[j];
             }
             next_eta = (ws.eta + alpha * ws.step_dir[k]).clamp(-20.0, 20.0);
-            let ll_new = eval_loglik_eta(y, z_slice, k, c, &ws.next_beta, next_eta);
-            if ll_new.is_finite() && ll_new >= log_lik + 1e-4 * alpha * dir_deriv {
-                accepted = true;
-                break;
-            }
-            // Near the exact optimum, Delta(ll) = O(||g||^2) falls below 1 ULP of ll.
-            if (alpha - 1.0).abs() < 1e-15
-                && ll_new.is_finite()
-                && ll_new >= log_lik - 1e-12 * (1.0 + log_lik.abs())
-                && eval_loglik_grad_hess_eta_into(
+
+            if ls_step == 0 {
+                // Fast path: evaluate log-likelihood, gradient, and Hessian together on the first
+                // trial step so accepted full Newton steps skip a duplicate pass over erfc/exp/ln.
+                if let Ok(ll_new) = eval_loglik_grad_hess_eta_into(
                     y,
                     z_slice,
                     k,
@@ -710,14 +869,32 @@ fn run_newton_mle_into(
                     next_eta,
                     &mut ws.cand_grad,
                     &mut ws.cand_hess,
-                )
-                .is_ok()
-            {
-                let cand_gn = ws
-                    .cand_grad
-                    .iter()
-                    .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-                if cand_gn < grad_norm {
+                ) {
+                    if ll_new.is_finite() && ll_new >= log_lik + 1e-4 * alpha * dir_deriv {
+                        accepted = true;
+                        have_cand_gh = true;
+                        cand_ll = ll_new;
+                        break;
+                    }
+                    if (alpha - 1.0).abs() < 1e-15
+                        && ll_new.is_finite()
+                        && ll_new >= log_lik - 1e-12 * (1.0 + log_lik.abs())
+                    {
+                        let cand_gn = ws
+                            .cand_grad
+                            .iter()
+                            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+                        if cand_gn < grad_norm {
+                            accepted = true;
+                            have_cand_gh = true;
+                            cand_ll = ll_new;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let ll_new = eval_loglik_eta(y, z_slice, k, c, &ws.next_beta, next_eta);
+                if ll_new.is_finite() && ll_new >= log_lik + 1e-4 * alpha * dir_deriv {
                     accepted = true;
                     break;
                 }
@@ -742,16 +919,22 @@ fn run_newton_mle_into(
         ws.beta.copy_from_slice(&ws.next_beta);
         ws.eta = next_eta;
 
-        log_lik = eval_loglik_grad_hess_eta_into(
-            y,
-            z_slice,
-            k,
-            c,
-            &ws.beta,
-            ws.eta,
-            &mut ws.grad,
-            &mut ws.hess,
-        )?;
+        if have_cand_gh {
+            log_lik = cand_ll;
+            std::mem::swap(&mut ws.grad, &mut ws.cand_grad);
+            std::mem::swap(&mut ws.hess, &mut ws.cand_hess);
+        } else {
+            log_lik = eval_loglik_grad_hess_eta_into(
+                y,
+                z_slice,
+                k,
+                c,
+                &ws.beta,
+                ws.eta,
+                &mut ws.grad,
+                &mut ws.hess,
+            )?;
+        }
         grad_norm = ws.grad.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
 
         if grad_norm <= config.grad_tol && step_inf <= config.step_tol {
@@ -1673,6 +1856,8 @@ pub fn simar_wilson_2007_algorithm2(
 
     let chunk_size = l1.div_ceil(l1_threads);
     let mut l1_deltas_flat = vec![f64::NAN; l1 * n];
+    let use_hull = n >= 48 && (m_in + s_out + usize::from(config.rts != ReturnsToScale::Crs)) <= 32;
+    let k_init = if n >= 128 { 32 } else { 0 };
 
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(l1_threads);
@@ -1686,21 +1871,39 @@ pub fn simar_wilson_2007_algorithm2(
 
             handles.push(scope.spawn(move || -> Result<()> {
                 let mut delta_star = vec![0.0_f64; n];
+                let mut ratios = vec![0.0_f64; n];
                 let mut rank_idx: Vec<usize> = (0..n).collect();
                 let mut priority_seed = Vec::with_capacity(256);
                 let mut pseudo_buf = match config.orientation {
                     Orientation::Input => vec![0.0_f64; x_orig.len()],
                     Orientation::Output => vec![0.0_f64; y_orig.len()],
                 };
-                let mut dea_ws = BootstrapDeaWorkspace::new(
-                    n,
-                    m_in,
-                    s_out,
-                    config.orientation,
-                    config.rts,
-                    &config.simplex,
-                    seed_ref,
-                )?;
+                let mut hull_ws = if use_hull {
+                    Some(HullDeaWorkspace::new(
+                        n,
+                        m_in,
+                        s_out,
+                        config.orientation,
+                        config.rts,
+                        &config.simplex,
+                        seed_ref,
+                    )?)
+                } else {
+                    None
+                };
+                let mut dea_ws = if !use_hull {
+                    Some(BootstrapDeaWorkspace::new(
+                        n,
+                        m_in,
+                        s_out,
+                        config.orientation,
+                        config.rts,
+                        &config.simplex,
+                        seed_ref,
+                    )?)
+                } else {
+                    None
+                };
                 let q_slack_start = n + 1;
                 let q_total_s1 = n
                     + 1
@@ -1719,73 +1922,137 @@ pub fn simar_wilson_2007_algorithm2(
                         delta_star[j] = rng.next_left_truncated_normal(mu_ref[j], sigma_s1, c)?;
                     }
 
-                    // Seed active pricing cache with pseudo-frontier candidates (delta_star closest to 1.0).
-                    let n_slacks = q_total_s1 - q_slack_start;
-                    let k_front = 64usize.min(128usize.saturating_sub(n_slacks)).min(n);
-                    priority_seed.clear();
-                    if k_front > 0 && n > 32 {
-                        let cmp = |&a: &usize, &b_idx: &usize| {
-                            delta_star[a].total_cmp(&delta_star[b_idx])
-                        };
-                        if k_front < n {
-                            rank_idx.select_nth_unstable_by(k_front, cmp);
-                        }
-                        priority_seed.extend_from_slice(&rank_idx[..k_front]);
-                    }
-                    for slack_col in q_slack_start..q_total_s1 {
-                        priority_seed.push(slack_col);
-                    }
-                    let prio_opt = if n > 32 {
-                        Some(priority_seed.as_slice())
-                    } else {
-                        None
-                    };
-
                     // Update pseudo-dataset (X_b*, Y_b*) in-place per SW07 Algorithm #2 Step 3.
-                    match config.orientation {
-                        Orientation::Input => {
-                            for j in 0..n {
-                                let ratio = delta_star[j] / orig_delta_ref[j];
-                                let off = j * m_in;
-                                scale_copy_fast4(
-                                    ratio,
-                                    &x_orig[off..off + m_in],
-                                    &mut pseudo_buf[off..off + m_in],
-                                );
+                    if let Some(ref mut hws) = hull_ws {
+                        for j in 0..n {
+                            let ratio = match config.orientation {
+                                Orientation::Input => delta_star[j] / orig_delta_ref[j],
+                                Orientation::Output => orig_delta_ref[j] / delta_star[j],
+                            };
+                            ratios[j] = ratio;
+                            match config.orientation {
+                                Orientation::Input => {
+                                    let off = j * m_in;
+                                    scale_copy_fast4(
+                                        ratio,
+                                        &x_orig[off..off + m_in],
+                                        &mut pseudo_buf[off..off + m_in],
+                                    );
+                                }
+                                Orientation::Output => {
+                                    let off = j * s_out;
+                                    scale_copy_fast4(
+                                        ratio,
+                                        &y_orig[off..off + s_out],
+                                        &mut pseudo_buf[off..off + s_out],
+                                    );
+                                }
                             }
-                            dea_ws.evaluate_into_warm(
-                                x_orig,
-                                y_orig,
-                                &pseudo_buf,
-                                y_orig,
-                                true,
-                                false,
-                                Some(orig_bases_ref.as_slice()),
-                                prio_opt,
-                                rep_out,
-                            )?;
                         }
-                        Orientation::Output => {
-                            for j in 0..n {
-                                let ratio = orig_delta_ref[j] / delta_star[j];
-                                let off = j * s_out;
-                                scale_copy_fast4(
-                                    ratio,
-                                    &y_orig[off..off + s_out],
-                                    &mut pseudo_buf[off..off + s_out],
-                                );
+                        rank_idx.sort_unstable_by(|&a, &b_idx| {
+                            delta_star[a].total_cmp(&delta_star[b_idx])
+                        });
+                        match config.orientation {
+                            Orientation::Input => {
+                                hws.evaluate_self_scaled_into(
+                                    x_orig,
+                                    y_orig,
+                                    &pseudo_buf,
+                                    y_orig,
+                                    true,
+                                    false,
+                                    Some(&ratios),
+                                    &rank_idx,
+                                    k_init,
+                                    Some(orig_bases_ref.as_slice()),
+                                    Some(seed_ref.as_slice()),
+                                    rep_out,
+                                )?;
                             }
-                            dea_ws.evaluate_into_warm(
-                                x_orig,
-                                y_orig,
-                                x_orig,
-                                &pseudo_buf,
-                                false,
-                                true,
-                                Some(orig_bases_ref.as_slice()),
-                                prio_opt,
-                                rep_out,
-                            )?;
+                            Orientation::Output => {
+                                hws.evaluate_self_scaled_into(
+                                    x_orig,
+                                    y_orig,
+                                    x_orig,
+                                    &pseudo_buf,
+                                    false,
+                                    true,
+                                    Some(&ratios),
+                                    &rank_idx,
+                                    k_init,
+                                    Some(orig_bases_ref.as_slice()),
+                                    Some(seed_ref.as_slice()),
+                                    rep_out,
+                                )?;
+                            }
+                        }
+                    } else if let Some(ref mut dws) = dea_ws {
+                        let n_slacks = q_total_s1 - q_slack_start;
+                        let k_front = 64usize.min(128usize.saturating_sub(n_slacks)).min(n);
+                        priority_seed.clear();
+                        if k_front > 0 && n > 32 {
+                            let cmp = |&a: &usize, &b_idx: &usize| {
+                                delta_star[a].total_cmp(&delta_star[b_idx])
+                            };
+                            if k_front < n {
+                                rank_idx.select_nth_unstable_by(k_front, cmp);
+                            }
+                            priority_seed.extend_from_slice(&rank_idx[..k_front]);
+                        }
+                        for slack_col in q_slack_start..q_total_s1 {
+                            priority_seed.push(slack_col);
+                        }
+                        let prio_opt = if n > 32 {
+                            Some(priority_seed.as_slice())
+                        } else {
+                            None
+                        };
+
+                        match config.orientation {
+                            Orientation::Input => {
+                                for j in 0..n {
+                                    let ratio = delta_star[j] / orig_delta_ref[j];
+                                    let off = j * m_in;
+                                    scale_copy_fast4(
+                                        ratio,
+                                        &x_orig[off..off + m_in],
+                                        &mut pseudo_buf[off..off + m_in],
+                                    );
+                                }
+                                dws.evaluate_into_warm(
+                                    x_orig,
+                                    y_orig,
+                                    &pseudo_buf,
+                                    y_orig,
+                                    true,
+                                    false,
+                                    Some(orig_bases_ref.as_slice()),
+                                    prio_opt,
+                                    rep_out,
+                                )?;
+                            }
+                            Orientation::Output => {
+                                for j in 0..n {
+                                    let ratio = orig_delta_ref[j] / delta_star[j];
+                                    let off = j * s_out;
+                                    scale_copy_fast4(
+                                        ratio,
+                                        &y_orig[off..off + s_out],
+                                        &mut pseudo_buf[off..off + s_out],
+                                    );
+                                }
+                                dws.evaluate_into_warm(
+                                    x_orig,
+                                    y_orig,
+                                    x_orig,
+                                    &pseudo_buf,
+                                    false,
+                                    true,
+                                    Some(orig_bases_ref.as_slice()),
+                                    prio_opt,
+                                    rep_out,
+                                )?;
+                            }
                         }
                     }
                     if config.orientation == Orientation::Input {

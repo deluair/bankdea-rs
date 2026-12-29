@@ -830,7 +830,7 @@ pub(crate) struct DeaAnalyticBasis {
 /// Fills `inv_b` (`p x p` row-major) and `x_b` (`p`) analytically for a DEA self/cross basis.
 /// Returns `false` if any pivot denominator is tiny/non-finite so caller falls back to LU.
 #[inline]
-fn init_dea_basis_inv_and_xb(
+pub(crate) fn init_dea_basis_inv_and_xb(
     spec: DeaAnalyticBasis,
     p: usize,
     a_cols: &[f64],
@@ -1656,20 +1656,20 @@ enum KernelStatus {
     NumericalFailure,
 }
 
-struct SimplexScratch {
-    lu: LuFactorization,
-    b_mat: Vec<f64>,
+pub(crate) struct SimplexScratch {
+    pub(crate) lu: LuFactorization,
+    pub(crate) b_mat: Vec<f64>,
     /// Explicit row-major basis inverse $B^{-1}$ (`p * p`) for fast Sherman-Morrison rank-1 updates (`p <= 32`).
-    inv_b: Vec<f64>,
-    inv_e: Vec<f64>,
-    inv_col: Vec<f64>,
-    pi_check: Vec<f64>,
-    c_b: Vec<f64>,
-    pi: Vec<f64>,
-    btran_work: Vec<f64>,
-    btran_w: Vec<f64>,
-    d: Vec<f64>,
-    x_b: Vec<f64>,
+    pub(crate) inv_b: Vec<f64>,
+    pub(crate) inv_e: Vec<f64>,
+    pub(crate) inv_col: Vec<f64>,
+    pub(crate) pi_check: Vec<f64>,
+    pub(crate) c_b: Vec<f64>,
+    pub(crate) pi: Vec<f64>,
+    pub(crate) btran_work: Vec<f64>,
+    pub(crate) btran_w: Vec<f64>,
+    pub(crate) d: Vec<f64>,
+    pub(crate) x_b: Vec<f64>,
     /// Flat PFI eta leave-row indices for `p > 32`.
     eta_rows: Vec<usize>,
     /// Flat contiguous PFI eta columns (`eta_rows.len() * p`) for `p > 32` (zero inner `Vec`s).
@@ -1677,7 +1677,7 @@ struct SimplexScratch {
 }
 
 impl SimplexScratch {
-    fn new(p: usize) -> Self {
+    pub(crate) fn new(p: usize) -> Self {
         Self {
             lu: LuFactorization::empty_with_capacity(p),
             b_mat: vec![0.0; p * p],
@@ -1740,7 +1740,7 @@ fn empty_status_solution(
     }
 }
 
-fn vec_inf_norm(v: &[f64]) -> f64 {
+pub(crate) fn vec_inf_norm(v: &[f64]) -> f64 {
     let mut m = 0.0_f64;
     for &x in v {
         let ax = x.abs();
@@ -1818,7 +1818,7 @@ fn ruiz_equilibrate(
     }
 }
 
-fn factorize_basis_into(
+pub(crate) fn factorize_basis_into(
     p: usize,
     a_cols: &[f64],
     override_col: Option<(usize, &[f64])>,
@@ -1837,7 +1837,7 @@ fn factorize_basis_into(
 
 /// Builds the explicit row-major inverse $B^{-1}$ directly from the current LU factor
 /// inside `ws` with zero heap allocations.
-fn rebuild_inv_b_from_lu(p: usize, ws: &mut SimplexScratch) -> Result<()> {
+pub(crate) fn rebuild_inv_b_from_lu(p: usize, ws: &mut SimplexScratch) -> Result<()> {
     ws.inv_e.fill(0.0);
     for j in 0..p {
         ws.inv_e[j] = 1.0;
@@ -1852,7 +1852,7 @@ fn rebuild_inv_b_from_lu(p: usize, ws: &mut SimplexScratch) -> Result<()> {
 
 /// Computes $d = B^{-1} a_{\text{enter}}$ for row-major $B^{-1}$ (`p x p`).
 #[inline]
-fn ftran_from_inv_b(p: usize, inv_b: &[f64], col: &[f64], d: &mut [f64]) {
+pub(crate) fn ftran_from_inv_b(p: usize, inv_b: &[f64], col: &[f64], d: &mut [f64]) {
     match p {
         6 => {
             let [a0, a1, a2, a3, a4, a5] = [col[0], col[1], col[2], col[3], col[4], col[5]];
@@ -1892,7 +1892,13 @@ fn ftran_from_inv_b(p: usize, inv_b: &[f64], col: &[f64], d: &mut [f64]) {
 /// Computes $\pi = (c_B^\top B^{-1})^\top$ with zero-skipping so single-nonzero DEA cost
 /// vectors execute as a single contiguous row copy/negation.
 #[inline]
-fn btran_from_inv_b(p: usize, inv_b: &[f64], basis: &[usize], c: &[f64], pi: &mut [f64]) {
+pub(crate) fn btran_from_inv_b(
+    p: usize,
+    inv_b: &[f64],
+    basis: &[usize],
+    c: &[f64],
+    pi: &mut [f64],
+) {
     let mut initialized = false;
     for (k, &col_idx) in basis.iter().enumerate().take(p) {
         let ck = c[col_idx];
@@ -1933,7 +1939,12 @@ fn btran_from_inv_b(p: usize, inv_b: &[f64], basis: &[usize], c: &[f64], pi: &mu
 /// Applies Sherman-Morrison rank-1 inverse update to row-major $B^{-1}$ after pivoting
 /// column `enter` into basis position `leave_row`.
 #[inline]
-fn sherman_morrison_update_inv_b(p: usize, inv_b: &mut [f64], d: &[f64], leave_row: usize) {
+pub(crate) fn sherman_morrison_update_inv_b(
+    p: usize,
+    inv_b: &mut [f64],
+    d: &[f64],
+    leave_row: usize,
+) {
     let inv_piv = 1.0 / d[leave_row];
     let r_off = leave_row * p;
     for v in &mut inv_b[r_off..r_off + p] {
@@ -2820,11 +2831,11 @@ fn price_active_rows_simd(
     } else {
         opt_tol - pi_rts
     };
-    let thresh_min = opt_tol - pi_rts;
 
+    // Invariant: gate >= thresh_min = opt_tol - pi_rts, so $dl > gate implies $dl > thresh_min.
     macro_rules! check_lam_hit {
         ($l:expr, $dl:expr) => {
-            if $dl > gate && $dl > thresh_min {
+            if $dl > gate {
                 let col = act.lam_cols[$l];
                 if !is_basic[col] {
                     if normalized {
@@ -2848,35 +2859,18 @@ fn price_active_rows_simd(
     }
 
     if k_lam > 0 {
-        match p_scan {
-            6 => {
-                let [p0, p1, p2, p3, p4, p5] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5]];
-                let r0 = &a_rows[0..k_lam];
-                let r1 = &a_rows[ACTIVE_CAP..ACTIVE_CAP + k_lam];
-                let r2 = &a_rows[2 * ACTIVE_CAP..2 * ACTIVE_CAP + k_lam];
-                let r3 = &a_rows[3 * ACTIVE_CAP..3 * ACTIVE_CAP + k_lam];
-                let r4 = &a_rows[4 * ACTIVE_CAP..4 * ACTIVE_CAP + k_lam];
-                let r5 = &a_rows[5 * ACTIVE_CAP..5 * ACTIVE_CAP + k_lam];
-                let (c0, t0) = r0.as_chunks::<8>();
-                let (c1, t1) = r1.as_chunks::<8>();
-                let (c2, t2) = r2.as_chunks::<8>();
-                let (c3, t3) = r3.as_chunks::<8>();
-                let (c4, t4) = r4.as_chunks::<8>();
-                let (c5, t5) = r5.as_chunks::<8>();
-                for (ci, (((((v0, v1), v2), v3), v4), v5)) in c0
-                    .iter()
-                    .zip(c1.iter())
-                    .zip(c2.iter())
-                    .zip(c3.iter())
-                    .zip(c4.iter())
-                    .zip(c5.iter())
-                    .enumerate()
-                {
+        macro_rules! scan_act_8wide {
+            ($($r_idx:expr),+ ; $dot_expr:expr ; $($v:ident, $pvar:ident, $rsl:ident, $csl:ident, $tsl:ident),+) => {{
+                $(
+                    let $pvar = pi[$r_idx];
+                    let $rsl = &a_rows[$r_idx * ACTIVE_CAP..$r_idx * ACTIVE_CAP + k_lam];
+                    let ($csl, $tsl) = $rsl.as_chunks::<8>();
+                )+
+                for ci in 0..(k_lam / 8) {
                     let mut d = [0.0_f64; 8];
+                    $(let $v = &$csl[ci];)+
                     for lane in 0..8 {
-                        d[lane] = ((p0 * v0[lane] + p1 * v1[lane])
-                            + (p2 * v2[lane] + p3 * v3[lane]))
-                            + (p4 * v4[lane] + p5 * v5[lane]);
+                        d[lane] = $dot_expr($($pvar, $v[lane]),+);
                     }
                     let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
                     let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
@@ -2887,19 +2881,74 @@ fn price_active_rows_simd(
                         }
                     }
                 }
-                for (lane, (((((&v0, &v1), &v2), &v3), &v4), &v5)) in t0
-                    .iter()
-                    .zip(t1.iter())
-                    .zip(t2.iter())
-                    .zip(t3.iter())
-                    .zip(t4.iter())
-                    .zip(t5.iter())
-                    .enumerate()
-                {
-                    let dl = ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + (p4 * v4 + p5 * v5);
+                for lane in 0..(k_lam - k8) {
+                    let dl = $dot_expr($($pvar, $tsl[lane]),+);
                     check_lam_hit!(k8 + lane, dl);
                 }
-            }
+            }};
+        }
+
+        match p_scan {
+            4 => scan_act_8wide!(
+                0, 1, 2, 3;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64| {
+                    (p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3
+            ),
+            5 => scan_act_8wide!(
+                0, 1, 2, 3, 4;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + p4 * v4
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4
+            ),
+            6 => scan_act_8wide!(
+                0, 1, 2, 3, 4, 5;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + (p4 * v4 + p5 * v5)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5
+            ),
+            7 => scan_act_8wide!(
+                0, 1, 2, 3, 4, 5, 6;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64, p6: f64, v6: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + ((p4 * v4 + p5 * v5) + p6 * v6)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5,
+                v6, p6, r6, c6, t6
+            ),
+            8 => scan_act_8wide!(
+                0, 1, 2, 3, 4, 5, 6, 7;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64, p6: f64, v6: f64, p7: f64, v7: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + ((p4 * v4 + p5 * v5) + (p6 * v6 + p7 * v7))
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5,
+                v6, p6, r6, c6, t6,
+                v7, p7, r7, c7, t7
+            ),
             _ => {
                 let mut idx = 0usize;
                 while idx < k8 {
@@ -2998,9 +3047,10 @@ fn price_rows_normalized(
         };
         let n8 = (n_lam / 8) * 8;
 
+        // Invariant: gate >= thresh_min = opt_tol - pi_rts, so $dl > gate implies $dl > thresh_min.
         macro_rules! check_lam {
             ($col:expr, $dl:expr) => {
-                if $dl > gate && $dl > thresh_min && !is_basic[$col] && $col != ov_idx {
+                if $dl > gate && !is_basic[$col] && $col != ov_idx {
                     let sc = -($dl + pi_rts) * inv_norm[$col];
                     if sc < best {
                         best = sc;
@@ -3011,35 +3061,18 @@ fn price_rows_normalized(
             };
         }
 
-        match p_scan {
-            6 => {
-                let [p0, p1, p2, p3, p4, p5] = [pi[0], pi[1], pi[2], pi[3], pi[4], pi[5]];
-                let r0 = &a_rows[0..n_lam];
-                let r1 = &a_rows[q..q + n_lam];
-                let r2 = &a_rows[2 * q..2 * q + n_lam];
-                let r3 = &a_rows[3 * q..3 * q + n_lam];
-                let r4 = &a_rows[4 * q..4 * q + n_lam];
-                let r5 = &a_rows[5 * q..5 * q + n_lam];
-                let (c0, t0) = r0.as_chunks::<8>();
-                let (c1, t1) = r1.as_chunks::<8>();
-                let (c2, t2) = r2.as_chunks::<8>();
-                let (c3, t3) = r3.as_chunks::<8>();
-                let (c4, t4) = r4.as_chunks::<8>();
-                let (c5, t5) = r5.as_chunks::<8>();
-                for (ci, (((((v0, v1), v2), v3), v4), v5)) in c0
-                    .iter()
-                    .zip(c1.iter())
-                    .zip(c2.iter())
-                    .zip(c3.iter())
-                    .zip(c4.iter())
-                    .zip(c5.iter())
-                    .enumerate()
-                {
+        macro_rules! scan_full_8wide {
+            ($($r_idx:expr),+ ; $dot_expr:expr ; $($v:ident, $pvar:ident, $rsl:ident, $csl:ident, $tsl:ident),+) => {{
+                $(
+                    let $pvar = pi[$r_idx];
+                    let $rsl = &a_rows[$r_idx * q..$r_idx * q + n_lam];
+                    let ($csl, $tsl) = $rsl.as_chunks::<8>();
+                )+
+                for ci in 0..(n_lam / 8) {
                     let mut d = [0.0_f64; 8];
+                    $(let $v = &$csl[ci];)+
                     for lane in 0..8 {
-                        d[lane] = ((p0 * v0[lane] + p1 * v1[lane])
-                            + (p2 * v2[lane] + p3 * v3[lane]))
-                            + (p4 * v4[lane] + p5 * v5[lane]);
+                        d[lane] = $dot_expr($($pvar, $v[lane]),+);
                     }
                     let m0 = d[0].max(d[1]).max(d[2].max(d[3]));
                     let m1 = d[4].max(d[5]).max(d[6].max(d[7]));
@@ -3050,19 +3083,74 @@ fn price_rows_normalized(
                         }
                     }
                 }
-                for (lane, (((((&v0, &v1), &v2), &v3), &v4), &v5)) in t0
-                    .iter()
-                    .zip(t1.iter())
-                    .zip(t2.iter())
-                    .zip(t3.iter())
-                    .zip(t4.iter())
-                    .zip(t5.iter())
-                    .enumerate()
-                {
-                    let dl = ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + (p4 * v4 + p5 * v5);
+                for lane in 0..(n_lam - n8) {
+                    let dl = $dot_expr($($pvar, $tsl[lane]),+);
                     check_lam!(n8 + lane, dl);
                 }
-            }
+            }};
+        }
+
+        match p_scan {
+            4 => scan_full_8wide!(
+                0, 1, 2, 3;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64| {
+                    (p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3
+            ),
+            5 => scan_full_8wide!(
+                0, 1, 2, 3, 4;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + p4 * v4
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4
+            ),
+            6 => scan_full_8wide!(
+                0, 1, 2, 3, 4, 5;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + (p4 * v4 + p5 * v5)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5
+            ),
+            7 => scan_full_8wide!(
+                0, 1, 2, 3, 4, 5, 6;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64, p6: f64, v6: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + ((p4 * v4 + p5 * v5) + p6 * v6)
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5,
+                v6, p6, r6, c6, t6
+            ),
+            8 => scan_full_8wide!(
+                0, 1, 2, 3, 4, 5, 6, 7;
+                |p0: f64, v0: f64, p1: f64, v1: f64, p2: f64, v2: f64, p3: f64, v3: f64, p4: f64, v4: f64, p5: f64, v5: f64, p6: f64, v6: f64, p7: f64, v7: f64| {
+                    ((p0 * v0 + p1 * v1) + (p2 * v2 + p3 * v3)) + ((p4 * v4 + p5 * v5) + (p6 * v6 + p7 * v7))
+                };
+                v0, p0, r0, c0, t0,
+                v1, p1, r1, c1, t1,
+                v2, p2, r2, c2, t2,
+                v3, p3, r3, c3, t3,
+                v4, p4, r4, c4, t4,
+                v5, p5, r5, c5, t5,
+                v6, p6, r6, c6, t6,
+                v7, p7, r7, c7, t7
+            ),
             _ => {
                 let mut j = 0usize;
                 while j < n8 {

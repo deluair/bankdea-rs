@@ -1,8 +1,8 @@
 {
   "engine": "python_scipy_highs",
   "solver": "scipy.optimize.linprog(highs-ds/highs) + scipy.optimize.minimize(trust-ncg/BFGS)",
-  "peak_rss_mb": 140.0234375,
-  "scale_ms_median": 48177.92743098107,
+  "peak_rss_mb": 140.7109375,
+  "scale_ms_median": 39908.5743619944,
   "parity": {
     "n_dmus": 100,
     "n_inputs": 3,
@@ -10,16 +10,16 @@
     "n_periods": 2,
     "seed": 20260101,
     "deterministic_rng": false,
-    "elapsed_ms": 36649.73715500673,
+    "elapsed_ms": 34236.82298898348,
     "stage_ms": {
-      "ccr_input_ms": 274.47976599796675,
-      "ccr_output_ms": 270.11026997934096,
-      "bcc_input_ms": 587.1478159970138,
-      "bcc_output_ms": 493.2400970137678,
-      "banker_rts_ms": 243.3968450059183,
-      "malmquist_both_ms": 1460.5637110071257,
-      "bootstrap_sw98_ms": 25227.104655001312,
-      "truncreg_sw07_ms": 8093.686339998385
+      "ccr_input_ms": 235.8183280157391,
+      "ccr_output_ms": 242.61576199205592,
+      "bcc_input_ms": 499.2872150032781,
+      "bcc_output_ms": 487.5337520206813,
+      "banker_rts_ms": 240.17975098104216,
+      "malmquist_both_ms": 1430.9025969996583,
+      "bootstrap_sw98_ms": 24351.466831984,
+      "truncreg_sw07_ms": 6749.0133219980635
     },
     "ccr_input": {
       "orientation": "Input",
@@ -13298,25 +13298,25 @@
     "n_periods": 2,
     "runs": 3,
     "deterministic_runs_ms": [
-      49216.63296301267,
-      48177.92743098107,
-      43106.46390399779
+      39616.55735800741,
+      40236.795350996545,
+      39908.5743619944
     ],
-    "deterministic_median_ms": 48177.92743098107,
+    "deterministic_median_ms": 39908.5743619944,
     "stage_median_ms": {
-      "ccr_ms": 6157.607887987979,
-      "bcc_ms": 12665.655941003934,
-      "banker_rts_ms": 5935.949142993195,
-      "malmquist_ms": 18762.479776982218,
-      "bootstrap_sw98_ms": 21092.35193100176,
-      "truncreg_sw07_ms": 18257.913445006125
+      "ccr_ms": 5472.614316997351,
+      "bcc_ms": 11821.71041201218,
+      "banker_rts_ms": 5608.545719005633,
+      "malmquist_ms": 17002.566829993157,
+      "bootstrap_sw98_ms": 17678.863165987423,
+      "truncreg_sw07_ms": 17922.93777500163
     },
     "bootstrap_reps_measured": 5,
     "bootstrap_runs_ms": [
-      21092.35193100176
+      17678.863165987423
     ],
-    "bootstrap_ms_per_rep": 4218.470386200352,
-    "bootstrap_projected_b1000_ms": 4218470.386200352,
+    "bootstrap_ms_per_rep": 3535.7726331974845,
+    "bootstrap_projected_b1000_ms": 3535772.6331974845,
     "sw07_l1_measured": 5,
     "sw07_l2_measured": 100,
     "estimates": {

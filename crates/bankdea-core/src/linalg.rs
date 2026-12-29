@@ -430,9 +430,13 @@ impl LuFactorization {
         let piv_tol = (1e-15 * max_elem).max(f64::MIN_POSITIVE);
 
         self.n = n;
-        self.lu.resize(expected, 0.0);
+        if self.lu.len() != expected {
+            self.lu.resize(expected, 0.0);
+        }
         self.lu.copy_from_slice(data);
-        self.piv.resize(n, 0);
+        if self.piv.len() != n {
+            self.piv.resize(n, 0);
+        }
         for (idx, slot) in self.piv.iter_mut().enumerate() {
             *slot = idx;
         }
@@ -443,6 +447,51 @@ impl LuFactorization {
 
         if n > BLOCK_THRESHOLD {
             lu_blocked_into(n, lu, piv, &mut self.parity, piv_tol)?;
+            return Ok(());
+        }
+
+        if n <= 8 {
+            for k in 0..n {
+                let mut pivot_row = k;
+                let mut max_abs = lu[k * n + k].abs();
+                for r in (k + 1)..n {
+                    let v = lu[r * n + k].abs();
+                    if v > max_abs {
+                        max_abs = v;
+                        pivot_row = r;
+                    }
+                }
+                if max_abs <= piv_tol || !max_abs.is_finite() {
+                    return Err(BankdeaError::SingularMatrix {
+                        context: "LuFactorization::factorize_slice",
+                    });
+                }
+
+                if pivot_row != k {
+                    let row_k = k * n;
+                    let row_p = pivot_row * n;
+                    for c in 0..n {
+                        lu.swap(row_k + c, row_p + c);
+                    }
+                    piv.swap(k, pivot_row);
+                    self.parity = -self.parity;
+                }
+
+                let inv_pivot = 1.0 / lu[k * n + k];
+                let k_off = k * n;
+                for i in (k + 1)..n {
+                    let i_off = i * n;
+                    let entry = lu[i_off + k];
+                    if entry == 0.0 {
+                        continue;
+                    }
+                    let factor = entry * inv_pivot;
+                    lu[i_off + k] = factor;
+                    for c in (k + 1)..n {
+                        lu[i_off + c] -= factor * lu[k_off + c];
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -517,6 +566,32 @@ impl LuFactorization {
         for i in 0..n {
             out[i] = rhs[self.piv[i]];
         }
+        if n <= 8 {
+            // Fast unchunked forward/back substitution for small simplex bases (p <= 8).
+            for i in 1..n {
+                let row_off = i * n;
+                let mut sum = out[i];
+                for j in 0..i {
+                    sum -= self.lu[row_off + j] * out[j];
+                }
+                out[i] = sum;
+            }
+            for i in (0..n).rev() {
+                let row_off = i * n;
+                let mut sum = out[i];
+                for j in (i + 1)..n {
+                    sum -= self.lu[row_off + j] * out[j];
+                }
+                let val = sum / self.lu[row_off + i];
+                if !val.is_finite() {
+                    return Err(BankdeaError::SingularMatrix {
+                        context: "LuFactorization::solve_into",
+                    });
+                }
+                out[i] = val;
+            }
+            return Ok(());
+        }
         // Forward substitution: L y = P b (unit lower triangular, contiguous row dot products).
         for i in 1..n {
             let row_off = i * n;
@@ -570,6 +645,43 @@ impl LuFactorization {
             });
         }
         work.copy_from_slice(rhs);
+        if n <= 8 {
+            for j in 0..n {
+                let diag = self.lu[j * n + j];
+                if !diag.is_finite() || diag == 0.0 {
+                    return Err(BankdeaError::SingularMatrix {
+                        context: "LuFactorization::solve_transpose_into",
+                    });
+                }
+                let wj = work[j];
+                if wj != 0.0 {
+                    let yj = wj / diag;
+                    if !yj.is_finite() {
+                        return Err(BankdeaError::SingularMatrix {
+                            context: "LuFactorization::solve_transpose_into",
+                        });
+                    }
+                    work[j] = yj;
+                    let row_off = j * n;
+                    for c in (j + 1)..n {
+                        work[c] -= yj * self.lu[row_off + c];
+                    }
+                }
+            }
+            for i in (1..n).rev() {
+                let wi = work[i];
+                if wi != 0.0 {
+                    let row_off = i * n;
+                    for c in 0..i {
+                        work[c] -= wi * self.lu[row_off + c];
+                    }
+                }
+            }
+            for i in 0..n {
+                out[self.piv[i]] = work[i];
+            }
+            return Ok(());
+        }
         // Since P A = L U => A^T = U^T L^T P:
         // 1. Solve U^T y = b via contiguous row updates across U[j, j+1..n].
         for j in 0..n {
@@ -865,6 +977,29 @@ impl WelfordAccumulator {
         } else {
             Some((self.m2 / (self.count as f64)).max(0.0))
         }
+    }
+}
+
+/// Fast unchunked dot product for short vectors (typically `p = 4..=8` in DEA dual checks).
+#[inline(always)]
+pub(crate) fn dot_small(x: &[f64], y: &[f64]) -> f64 {
+    debug_assert_eq!(x.len(), y.len());
+    match x.len() {
+        4 => (x[0] * y[0] + x[1] * y[1]) + (x[2] * y[2] + x[3] * y[3]),
+        5 => ((x[0] * y[0] + x[1] * y[1]) + (x[2] * y[2] + x[3] * y[3])) + x[4] * y[4],
+        6 => {
+            ((x[0] * y[0] + x[1] * y[1]) + (x[2] * y[2] + x[3] * y[3]))
+                + (x[4] * y[4] + x[5] * y[5])
+        }
+        7 => {
+            ((x[0] * y[0] + x[1] * y[1]) + (x[2] * y[2] + x[3] * y[3]))
+                + ((x[4] * y[4] + x[5] * y[5]) + x[6] * y[6])
+        }
+        8 => {
+            ((x[0] * y[0] + x[1] * y[1]) + (x[2] * y[2] + x[3] * y[3]))
+                + ((x[4] * y[4] + x[5] * y[5]) + (x[6] * y[6] + x[7] * y[7]))
+        }
+        _ => dot_fast4(x, y),
     }
 }
 
@@ -1667,6 +1802,117 @@ pub fn std_normal_cdf(x: f64) -> f64 {
         return f64::NAN;
     }
     0.5 * erfc_accurate(-x * FRAC_1_SQRT_2)
+}
+
+/// Jointly evaluates $(\phi(x), \Phi(x))$ sharing the single Cody (1969) split-argument
+/// exponential $\exp(-x^2/2)$ whenever $|x|/\sqrt{2} \in (0.46875, 27.3)$.
+#[inline]
+pub(crate) fn std_normal_pdf_and_cdf(x: f64) -> (f64, f64) {
+    const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+    #[allow(clippy::excessive_precision)]
+    const A: [f64; 5] = [
+        3.161_123_743_870_565_6e0,
+        1.138_641_541_510_501_6e2,
+        3.774_852_376_853_020_2e2,
+        3.209_377_589_138_469_5e3,
+        1.857_777_061_846_031_5e-1,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const B: [f64; 4] = [
+        2.360_129_095_234_412_1e1,
+        2.440_246_379_344_441_7e2,
+        1.282_616_526_077_372_3e3,
+        2.844_236_833_439_170_6e3,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const C: [f64; 9] = [
+        5.641_884_969_886_700_9e-1,
+        8.883_149_794_388_375_9e0,
+        6.611_919_063_714_162_9e1,
+        2.986_351_381_974_001_3e2,
+        8.819_522_212_417_690_9e2,
+        1.712_047_612_634_070_6e3,
+        2.051_078_377_826_071_5e3,
+        1.230_339_354_797_997_3e3,
+        2.153_115_354_744_038_5e-8,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const D: [f64; 8] = [
+        1.574_492_611_070_983_5e1,
+        1.176_939_508_913_124_9e2,
+        5.371_811_018_620_098_6e2,
+        1.621_389_574_566_690_2e3,
+        3.290_799_235_733_459_6e3,
+        4.362_619_090_143_247_2e3,
+        3.439_367_674_143_721_6e3,
+        1.230_339_354_803_749_4e3,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const P: [f64; 6] = [
+        3.053_266_349_612_323_4e-1,
+        3.603_448_999_498_044_4e-1,
+        1.257_817_261_112_292_5e-1,
+        1.608_378_514_874_227_7e-2,
+        6.587_491_615_298_378_0e-4,
+        1.631_538_713_730_209_8e-2,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const Q: [f64; 5] = [
+        2.568_520_192_289_822_4e0,
+        1.872_952_849_923_460_5e0,
+        5.279_051_029_514_284_1e-1,
+        6.051_834_131_244_131_9e-2,
+        2.335_204_976_268_691_9e-3,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const SQRPI: f64 = 5.641_895_835_477_562_869_5e-1;
+
+    if x.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    let u = -x * FRAC_1_SQRT_2;
+    let y = u.abs();
+    if y <= 0.46875 {
+        let ysq = if y > 1.11e-16 { y * y } else { 0.0 };
+        let mut xnum = A[4] * ysq;
+        let mut xden = ysq;
+        for i in 0..3 {
+            xnum = (xnum + A[i]) * ysq;
+            xden = (xden + B[i]) * ysq;
+        }
+        let erf_val = u * (xnum + A[3]) / (xden + B[3]);
+        (INV_SQRT_2PI * (-0.5 * x * x).exp(), 0.5 * (1.0 - erf_val))
+    } else if y <= 4.0 {
+        let mut xnum = C[8] * y;
+        let mut xden = y;
+        for i in 0..7 {
+            xnum = (xnum + C[i]) * y;
+            xden = (xden + D[i]) * y;
+        }
+        let ysq = (y * 16.0).trunc() / 16.0;
+        let del = (y - ysq) * (y + ysq);
+        let exp_neg_y2 = (-ysq * ysq).exp() * (-del).exp();
+        let res = ((xnum + C[7]) / (xden + D[7])) * exp_neg_y2;
+        let erfc_u = if u < 0.0 { 2.0 - res } else { res };
+        (INV_SQRT_2PI * exp_neg_y2, 0.5 * erfc_u)
+    } else if y >= 27.3 {
+        (0.0, if u < 0.0 { 1.0 } else { 0.0 })
+    } else {
+        let ysq = 1.0 / (y * y);
+        let mut xnum = P[5] * ysq;
+        let mut xden = ysq;
+        for i in 0..4 {
+            xnum = (xnum + P[i]) * ysq;
+            xden = (xden + Q[i]) * ysq;
+        }
+        let res0 = (SQRPI - ysq * (xnum + P[4]) / (xden + Q[4])) / y;
+        let y16 = (y * 16.0).trunc() / 16.0;
+        let del = (y - y16) * (y + y16);
+        let exp_neg_y2 = (-y16 * y16).exp() * (-del).exp();
+        let res = res0 * exp_neg_y2;
+        let erfc_u = if u < 0.0 { 2.0 - res } else { res };
+        (INV_SQRT_2PI * exp_neg_y2, 0.5 * erfc_u)
+    }
 }
 
 /// Evaluates the positive continued-fraction tail correction

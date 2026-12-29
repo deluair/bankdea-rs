@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 use crate::data::DeaDataset;
 use crate::dea::{
     resolve_num_threads, solve_stage1_scores_and_bases_with_self_basis, BootstrapDeaWorkspace,
-    Orientation, ReturnsToScale,
+    HullDeaWorkspace, Orientation, ReturnsToScale,
 };
 use crate::error::{BankdeaError, Result};
 use crate::linalg::{
@@ -431,7 +431,7 @@ pub fn simar_wilson_1998_bootstrap(
     };
 
     // 3. Parallel bootstrap replications with thread-count-invariant per-replication RNG
-    //    and zero-allocation reusable thread-local DEA workspaces.
+    //    and exact Dulá (2011) Frontier-Hull DEA workspaces (zero heap allocs per rep).
     let frontier_seed: Vec<usize> = (0..n)
         .filter(|&i| (orig_scores[i] - 1.0).abs() <= 1e-6)
         .collect();
@@ -439,6 +439,8 @@ pub fn simar_wilson_1998_bootstrap(
     let mut all_scores = vec![f64::NAN; b_reps * n];
     let x_orig = dataset.inputs_slice();
     let y_orig = dataset.outputs_slice();
+    let use_hull = n >= 48 && (m + s + usize::from(config.rts != ReturnsToScale::Crs)) <= 32;
+    let k_init = if n >= 128 { 64 } else { 0 };
 
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(threads);
@@ -451,21 +453,39 @@ pub fn simar_wilson_1998_bootstrap(
             handles.push(scope.spawn(move || -> Result<()> {
                 let mut beta_star = vec![0.0_f64; n];
                 let mut s_star = vec![0.0_f64; n];
+                let mut ratios = vec![0.0_f64; n];
                 let mut rank_idx: Vec<usize> = (0..n).collect();
                 let mut priority_seed = Vec::with_capacity(256);
                 let mut pseudo_buf = match config.orientation {
                     Orientation::Input => vec![0.0_f64; x_orig.len()],
                     Orientation::Output => vec![0.0_f64; y_orig.len()],
                 };
-                let mut dea_ws = BootstrapDeaWorkspace::new(
-                    n,
-                    m,
-                    s,
-                    config.orientation,
-                    config.rts,
-                    &config.simplex,
-                    seed_ref,
-                )?;
+                let mut hull_ws = if use_hull {
+                    Some(HullDeaWorkspace::new(
+                        n,
+                        m,
+                        s,
+                        config.orientation,
+                        config.rts,
+                        &config.simplex,
+                        seed_ref,
+                    )?)
+                } else {
+                    None
+                };
+                let mut dea_ws = if !use_hull {
+                    Some(BootstrapDeaWorkspace::new(
+                        n,
+                        m,
+                        s,
+                        config.orientation,
+                        config.rts,
+                        &config.simplex,
+                        seed_ref,
+                    )?)
+                } else {
+                    None
+                };
                 let q_slack_start = n + 1;
                 let q_total_s1 = n
                     + 1
@@ -533,74 +553,136 @@ pub fn simar_wilson_1998_bootstrap(
                         }
                     }
 
-                    // Seed active pricing cache with pseudo-frontier candidates (s_star closest to 1.0).
-                    let n_slacks = q_total_s1 - q_slack_start;
-                    let k_front = 64usize.min(128usize.saturating_sub(n_slacks)).min(n);
-                    priority_seed.clear();
-                    if k_front > 0 && n > 32 {
-                        let cmp = |&a: &usize, &b_idx: &usize| match config.orientation {
+                    // Update pseudo-frontier (X_b*, Y_b*) and exact radial ratios in-place.
+                    if let Some(ref mut hws) = hull_ws {
+                        for j in 0..n {
+                            let ratio = orig_ref[j] / s_star[j];
+                            ratios[j] = ratio;
+                            match config.orientation {
+                                Orientation::Input => {
+                                    let off = j * m;
+                                    scale_copy_fast4(
+                                        ratio,
+                                        &x_orig[off..off + m],
+                                        &mut pseudo_buf[off..off + m],
+                                    );
+                                }
+                                Orientation::Output => {
+                                    let off = j * s;
+                                    scale_copy_fast4(
+                                        ratio,
+                                        &y_orig[off..off + s],
+                                        &mut pseudo_buf[off..off + s],
+                                    );
+                                }
+                            }
+                        }
+                        rank_idx.sort_unstable_by(|&a, &b_idx| match config.orientation {
                             Orientation::Input => s_star[b_idx].total_cmp(&s_star[a]),
                             Orientation::Output => s_star[a].total_cmp(&s_star[b_idx]),
+                        });
+                        match config.orientation {
+                            Orientation::Input => {
+                                hws.evaluate_self_scaled_into(
+                                    x_orig,
+                                    y_orig,
+                                    &pseudo_buf,
+                                    y_orig,
+                                    true,
+                                    false,
+                                    Some(&ratios),
+                                    &rank_idx,
+                                    k_init,
+                                    Some(orig_bases_ref.as_slice()),
+                                    Some(seed_ref.as_slice()),
+                                    rep_out,
+                                )?;
+                            }
+                            Orientation::Output => {
+                                hws.evaluate_self_scaled_into(
+                                    x_orig,
+                                    y_orig,
+                                    x_orig,
+                                    &pseudo_buf,
+                                    false,
+                                    true,
+                                    Some(&ratios),
+                                    &rank_idx,
+                                    k_init,
+                                    Some(orig_bases_ref.as_slice()),
+                                    Some(seed_ref.as_slice()),
+                                    rep_out,
+                                )?;
+                            }
+                        }
+                    } else if let Some(ref mut dws) = dea_ws {
+                        let n_slacks = q_total_s1 - q_slack_start;
+                        let k_front = 64usize.min(128usize.saturating_sub(n_slacks)).min(n);
+                        priority_seed.clear();
+                        if k_front > 0 && n > 32 {
+                            let cmp = |&a: &usize, &b_idx: &usize| match config.orientation {
+                                Orientation::Input => s_star[b_idx].total_cmp(&s_star[a]),
+                                Orientation::Output => s_star[a].total_cmp(&s_star[b_idx]),
+                            };
+                            if k_front < n {
+                                rank_idx.select_nth_unstable_by(k_front, cmp);
+                            }
+                            priority_seed.extend_from_slice(&rank_idx[..k_front]);
+                        }
+                        for slack_col in q_slack_start..q_total_s1 {
+                            priority_seed.push(slack_col);
+                        }
+                        let prio_opt = if n > 32 {
+                            Some(priority_seed.as_slice())
+                        } else {
+                            None
                         };
-                        if k_front < n {
-                            rank_idx.select_nth_unstable_by(k_front, cmp);
-                        }
-                        priority_seed.extend_from_slice(&rank_idx[..k_front]);
-                    }
-                    for slack_col in q_slack_start..q_total_s1 {
-                        priority_seed.push(slack_col);
-                    }
-                    let prio_opt = if n > 32 {
-                        Some(priority_seed.as_slice())
-                    } else {
-                        None
-                    };
 
-                    // Update pseudo-frontier (X_b*, Y_b*) in-place (zero heap allocations).
-                    match config.orientation {
-                        Orientation::Input => {
-                            for j in 0..n {
-                                let ratio = orig_ref[j] / s_star[j];
-                                let off = j * m;
-                                scale_copy_fast4(
-                                    ratio,
-                                    &x_orig[off..off + m],
-                                    &mut pseudo_buf[off..off + m],
-                                );
+                        match config.orientation {
+                            Orientation::Input => {
+                                for j in 0..n {
+                                    let ratio = orig_ref[j] / s_star[j];
+                                    let off = j * m;
+                                    scale_copy_fast4(
+                                        ratio,
+                                        &x_orig[off..off + m],
+                                        &mut pseudo_buf[off..off + m],
+                                    );
+                                }
+                                dws.evaluate_into_warm(
+                                    x_orig,
+                                    y_orig,
+                                    &pseudo_buf,
+                                    y_orig,
+                                    true,
+                                    false,
+                                    Some(orig_bases_ref.as_slice()),
+                                    prio_opt,
+                                    rep_out,
+                                )?;
                             }
-                            dea_ws.evaluate_into_warm(
-                                x_orig,
-                                y_orig,
-                                &pseudo_buf,
-                                y_orig,
-                                true,
-                                false,
-                                Some(orig_bases_ref.as_slice()),
-                                prio_opt,
-                                rep_out,
-                            )?;
-                        }
-                        Orientation::Output => {
-                            for j in 0..n {
-                                let ratio = orig_ref[j] / s_star[j];
-                                let off = j * s;
-                                scale_copy_fast4(
-                                    ratio,
-                                    &y_orig[off..off + s],
-                                    &mut pseudo_buf[off..off + s],
-                                );
+                            Orientation::Output => {
+                                for j in 0..n {
+                                    let ratio = orig_ref[j] / s_star[j];
+                                    let off = j * s;
+                                    scale_copy_fast4(
+                                        ratio,
+                                        &y_orig[off..off + s],
+                                        &mut pseudo_buf[off..off + s],
+                                    );
+                                }
+                                dws.evaluate_into_warm(
+                                    x_orig,
+                                    y_orig,
+                                    x_orig,
+                                    &pseudo_buf,
+                                    false,
+                                    true,
+                                    Some(orig_bases_ref.as_slice()),
+                                    prio_opt,
+                                    rep_out,
+                                )?;
                             }
-                            dea_ws.evaluate_into_warm(
-                                x_orig,
-                                y_orig,
-                                x_orig,
-                                &pseudo_buf,
-                                false,
-                                true,
-                                Some(orig_bases_ref.as_slice()),
-                                prio_opt,
-                                rep_out,
-                            )?;
                         }
                     }
                 }
